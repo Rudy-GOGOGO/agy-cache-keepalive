@@ -1,0 +1,27 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "AGY_CACHE_TOOL_VERSION": "1.0.0",
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Cache Timer",
+  "description": "Standalone prompt cache countdown indicator and warm-vs-cold cost popover.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Cache Timer",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Cache Timer"
+      }
+    ]
+  }
+}

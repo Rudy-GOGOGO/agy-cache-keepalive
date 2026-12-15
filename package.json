@@ -1,0 +1,16 @@
+{
+  "name": "agy-powertools-mods-cache-tool",
+  "version": "1.0.0",
+  "type": "module",
+  "private": false,
+  "description": "Standalone prompt cache countdown indicator and warm-vs-cold cost estimator for Antigravity 2.0",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test tests/cache-tool.test.mjs",
+    "install:local": "sh ./install.sh",
+    "uninstall:local": "sh ./uninstall.sh"
+  }
+}

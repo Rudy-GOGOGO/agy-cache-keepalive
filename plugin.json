@@ -1,0 +1,10 @@
+{
+  "name": "agy-powertools-mods-cache-tool",
+  "displayName": "Cache Timer",
+  "version": "1.0.0",
+  "author": "Rudy-GOGOGO",
+  "homepage": "https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool",
+  "repository": "https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool",
+  "description": "Standalone prompt cache countdown indicator and warm-vs-cold cost estimator for Antigravity, fully decoupled from Agy Powertools updates.",
+  "logo": "assets/logo.svg"
+}

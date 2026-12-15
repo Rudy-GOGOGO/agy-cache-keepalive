@@ -1,0 +1,227 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fields, first, milliseconds, nested, string } from './protobuf.mjs';
+
+const VALID_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+const KNOWN_MODEL_ENUMS = new Map([
+  [342, 'GPT-OSS 120B (Medium)'],
+  [1016, 'Gemini 3.1 Pro (High)'],
+  [1026, 'Claude Opus 4.6 (Thinking)'],
+  [1035, 'Claude Sonnet 4.6 (Thinking)'],
+  [1401, 'Claude Opus 5.5 (Medium)'],
+  [1402, 'Claude Opus 5.5 (High)'],
+  [1417, 'Gemini 4 Argon (High)'],
+  [1418, 'Gemini 4 Argon (Medium)'],
+  [1419, 'Gemini 4 Argon (Low)'],
+  [1427, 'Gemini 4 Carbon (High)'],
+  [1437, 'Gemini 4 Carbon (Medium)'],
+  [1525, 'Gemini 4 Hydrogen (High)'],
+  [1526, 'Gemini 4 Hydrogen (Medium)'],
+  [1527, 'Gemini 4 Hydrogen (Low)'],
+  [1528, 'Gemini 4 Hydrogen (XHigh)'],
+  [1530, 'Gemini 4 Hydrogen (High)'],
+  [1531, 'Gemini 4 Hydrogen (XHigh)'],
+  [1532, 'Gemini 4 Neon (High)'],
+  [1533, 'Gemini 4 Neon (Medium)'],
+  [1535, 'Gemini 4 Neon (XHigh)'],
+  [1537, 'Orchestrator (Neon)'],
+  [1667, 'Orchestrator (Carbon)'],
+  [1668, 'Orchestrator (Argon)'],
+  [1669, 'Gemini 4 Hydrogen (Orchestrator)']
+]);
+
+const MODEL_PRICES = [
+  { key: 'carbon', match: /carbon|argon/i, name: 'Gemini 4 Carbon', input: 4.0, cache: 0.20, output: 20.0 },
+  { key: 'neon', match: /neon/i, name: 'Gemini 4 Neon', input: 3.0, cache: 0.15, output: 15.0 },
+  { key: 'hydrogen', match: /hydrogen/i, name: 'Gemini 4 Hydrogen', input: 1.5, cache: 0.075, output: 7.5 },
+  { key: 'opus', match: /opus/i, name: 'Claude Opus 5.5', input: 4.0, cache: 0.20, output: 20.0 },
+  { key: 'sonnet', match: /sonnet/i, name: 'Claude Sonnet 5.5', input: 2.0, cache: 0.10, output: 10.0 },
+  { key: 'orchestrator', match: /orchestrator/i, name: 'Orchestrator', input: 4.0, cache: 0.20, output: 20.0 }
+];
+
+const CURRENCY_FALLBACKS = {
+  USD: { code: 'USD', symbol: '$', rate: 1, decimals: 2 },
+  CNY: { code: 'CNY', symbol: '¥', rate: 7.2, decimals: 2 },
+  HKD: { code: 'HKD', symbol: 'HK$', rate: 7.8, decimals: 2 },
+  TWD: { code: 'TWD', symbol: 'NT$', rate: 32.5, decimals: 2 },
+  EUR: { code: 'EUR', symbol: '€', rate: 0.92, decimals: 2 },
+  GBP: { code: 'GBP', symbol: '£', rate: 0.79, decimals: 2 },
+  JPY: { code: 'JPY', symbol: '¥', rate: 152, decimals: 0 },
+  KRW: { code: 'KRW', symbol: '₩', rate: 1380, decimals: 0 }
+};
+
+export function matchPrice(modelStr = '') {
+  const s = String(modelStr || '').trim();
+  for (const item of MODEL_PRICES) {
+    if (item.match.test(s)) return item;
+  }
+  return MODEL_PRICES[0];
+}
+
+function appDataDir(home = homedir()) {
+  return process.env.ANTIGRAVITY_APP_DATA_DIR || join(home, '.gemini', 'antigravity');
+}
+
+function statKey(filePath) {
+  try {
+    const st = statSync(filePath, { bigint: true });
+    return `${st.mtimeNs}:${st.size}`;
+  } catch {
+    return '0:0';
+  }
+}
+
+function decodeGenRow(bytes) {
+  const generation = fields(bytes);
+  const chat = nested(generation, 1);
+  const usage = nested(chat, 4);
+  const start = nested(chat, 9);
+  const context = nested(start, 10);
+  const modelEnum = first(chat, 3, 0) || null;
+  const stepIndices = (generation.get(2) || []).flatMap(val => {
+    if (typeof val === 'number') return [val];
+    const indices = [];
+    let index = 0;
+    let shift = 0;
+    for (const byte of val) {
+      index |= (byte & 127) << shift;
+      if (byte & 128) shift += 7;
+      else { indices.push(index); index = 0; shift = 0; }
+    }
+    return indices;
+  });
+  return {
+    error: string(generation, 5),
+    stepIndices,
+    modelName: string(chat, 21) || string(chat, 19) || KNOWN_MODEL_ENUMS.get(modelEnum) || '',
+    inputTokens: first(usage, 2, 0),
+    cacheReadTokens: first(usage, 5, 0),
+    outputTokens: first(usage, 3, 0),
+    contextUsedTokens: first(context, 1, 0)
+  };
+}
+
+export function readDisplayPrefs(home = homedir()) {
+  const ptData = join(appDataDir(home), 'plugin_data', 'agy-powertools');
+  let language = 'zh-CN';
+  let currencyCode = 'USD';
+  try {
+    const ptSettingsPath = join(ptData, 'settings.json');
+    if (existsSync(ptSettingsPath)) {
+      const parsed = JSON.parse(readFileSync(ptSettingsPath, 'utf8'));
+      if (typeof parsed?.language === 'string' && parsed.language.trim()) language = parsed.language.trim();
+      if (typeof parsed?.currency === 'string' && CURRENCY_FALLBACKS[parsed.currency]) currencyCode = parsed.currency;
+    }
+  } catch {}
+  const base = CURRENCY_FALLBACKS[currencyCode] || CURRENCY_FALLBACKS.USD;
+  let rate = base.rate;
+  if (currencyCode !== 'USD') {
+    try {
+      const fxPath = join(ptData, 'exchange-rates.json');
+      if (existsSync(fxPath)) {
+        const fx = JSON.parse(readFileSync(fxPath, 'utf8'));
+        const cand = Number(fx?.rates?.[currencyCode] ?? fx?.[currencyCode]);
+        if (Number.isFinite(cand) && cand > 0) rate = cand;
+      }
+    } catch {}
+  }
+  return {
+    language,
+    currency: { code: base.code, symbol: base.symbol, rate, decimals: base.decimals }
+  };
+}
+
+export function createSessionCacheReader(home = homedir()) {
+  const convDir = join(appDataDir(home), 'conversations');
+  const cache = new Map();
+
+  function readConversation(conversationId) {
+    const cid = String(conversationId || '').trim();
+    if (!cid || !VALID_ID_RE.test(cid)) return null;
+    const dbPath = join(convDir, `${cid}.db`);
+    if (!existsSync(dbPath)) return null;
+
+    const stamp = `${statKey(dbPath)}|${statKey(`${dbPath}-wal`)}`;
+    const cached = cache.get(cid);
+    if (cached && cached.stamp === stamp) return cached.snapshot;
+
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=400;');
+
+      const stepTimes = new Map();
+      for (const row of db.prepare('SELECT idx, metadata FROM steps ORDER BY idx').all()) {
+        try {
+          const f = fields(row.metadata);
+          const ts = milliseconds(first(f, 8))
+            || milliseconds(first(f, 7))
+            || milliseconds(first(f, 1))
+            || milliseconds(first(f, 32));
+          if (Number.isFinite(ts) && ts > 0) stepTimes.set(row.idx, ts);
+        } catch {}
+      }
+
+      let latestTs = 0;
+      let latestModel = '';
+      let latestUsedTokens = 0;
+      let latestHitPct = null;
+      let savedUsd = 0;
+      let requestCount = 0;
+
+      for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
+        let gen;
+        try { gen = decodeGenRow(row.data); } catch { continue; }
+        if (gen.error) continue;
+        const totalIn = (Number(gen.inputTokens) || 0) + (Number(gen.cacheReadTokens) || 0);
+        if (!(totalIn > 0)) continue;
+
+        requestCount += 1;
+        const price = matchPrice(gen.modelName);
+        if (gen.cacheReadTokens > 0 && price.input > price.cache) {
+          savedUsd += (gen.cacheReadTokens * (price.input - price.cache)) / 1e6;
+        }
+
+        let genTs = 0;
+        for (const si of gen.stepIndices) {
+          const t = stepTimes.get(si);
+          if (t && t > genTs) genTs = t;
+        }
+        if (!genTs && stepTimes.size > 0) {
+          // Fallback to latest known step timestamp if stepIndices were absent.
+          for (const t of stepTimes.values()) {
+            if (t > genTs) genTs = t;
+          }
+        }
+        if (genTs >= latestTs) {
+          latestTs = genTs;
+          latestModel = gen.modelName || latestModel;
+          latestUsedTokens = gen.contextUsedTokens > 0 ? gen.contextUsedTokens : totalIn;
+          latestHitPct = Math.round((gen.cacheReadTokens / totalIn) * 1000) / 10;
+        }
+      }
+
+      const snapshot = {
+        conversationId: cid,
+        lastRequestAtMs: latestTs > 0 ? Math.round(latestTs) : null,
+        usedTokens: latestUsedTokens,
+        modelName: latestModel,
+        lastHitPct: latestHitPct,
+        savedUsd: Math.round(savedUsd * 1e6) / 1e6,
+        requestCount
+      };
+      cache.set(cid, { stamp, snapshot });
+      if (cache.size > 48) cache.delete(cache.keys().next().value);
+      return snapshot;
+    } catch {
+      return cached?.snapshot || null;
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  }
+
+  return { readConversation };
+}
