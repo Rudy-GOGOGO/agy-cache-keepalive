@@ -10,9 +10,9 @@
 
 ---
 
-Standalone **Antigravity 2.0** plugin providing an **active, adaptive prompt-cache keep-alive engine** plus a bottom-bar cache freshness countdown and warm-vs-cold cost estimator. Works completely independently and coexists cleanly with `agy-powertools` or any other Antigravity plugins.
+Standalone **Antigravity 2.0** plugin providing an **active, adaptive prompt-cache keep-alive engine**, plus a bottom-bar cache freshness countdown and warm-vs-cold cost estimator.
 
-> **100% Standalone**: Installed at `~/.gemini/config/plugins/agy-cache-keepalive/` with zero runtime dependencies and without modifying Antigravity's application bundle or any third-party plugins.
+> **100% Standalone**: Installed at `~/.gemini/config/plugins/agy-cache-keepalive/` with zero external dependencies and without modifying Antigravity's application bundle.
 
 ## Why v2.0 Exists (Empirical Findings)
 
@@ -65,10 +65,10 @@ sh ./uninstall.sh
 
 ## Runtime Scope & Security Disclosure
 
-- **Read-only filesystem access**: reads `~/.gemini/antigravity/conversations/*.db` (SQLite `PRAGMA query_only=ON`) and optionally `~/.gemini/antigravity/plugin_data/agy-powertools/{settings,exchange-rates}.json` (language & currency preferences only; never touches credentials or Keychain).
+- **Read-only filesystem access**: reads `~/.gemini/antigravity/conversations/*.db` (SQLite `PRAGMA query_only=ON`) and optional local language/currency preferences (never touches credentials or Keychain).
 - **Plugin data directory**: writes only to `~/.gemini/antigravity/plugin_data/agy-cache-keepalive/{settings,keepalive-state}.json` (`0600`).
 - **Localhost only**: connects exclusively to Antigravity's local CDP endpoint (`127.0.0.1` via `DevToolsActivePort`) and serves its sidecar Web UI on `127.0.0.1` authenticated with `SIDECAR_TOKEN`. Makes **zero** external network requests.
-- **Zero tampering**: never modifies `app.asar`, Antigravity binaries, or any `agy-powertools` files; uses safe DOM APIs only (no `innerHTML` or `eval`).
+- **Zero tampering**: never modifies `app.asar` or Antigravity binaries; uses safe DOM APIs only (no `innerHTML` or `eval`).
 
 ## License
 
