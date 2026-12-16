@@ -39,7 +39,7 @@ Full methodology, raw tables, and reproducible scripts:
 - **AIMD Adaptive TTL Engine (Follows Upstream Policy Changes)**:
   - Learns per-model empirical TTL online from both real turns and probes.
   - **2-Strike Anti-Replica-Hopping Debounce**: a single `0%` miss is ignored as a transient replica hop; 2 consecutive misses trigger multiplicative interval shrink (`×0.65` down to `90s`).
-  - **Sustained-Streak Relaxation**: 10 consecutive clean hits (`≥85%`) cautiously widen the interval (`+15%` up to `600s`) to save quota.
+  - **Sustained-Streak Relaxation**: Starts at `360s` (6 min); 10 consecutive clean hits (`≥75%`) cautiously widen the interval (`+15%` up to `480s` / 8 min) to save quota.
   - **Automatic Circuit Breaker**: trips for 2 hours if misses persist at the `90s` floor or if real turns after keep-alive stop hitting (e.g., if upstream stops honoring sliding renewal).
 - **Bottom-Bar Countdown & Decision Popover**:
   - Green countdown while fresh (resets automatically after each silent renewal), amber warning near boundary, red `Expired` after expiry.

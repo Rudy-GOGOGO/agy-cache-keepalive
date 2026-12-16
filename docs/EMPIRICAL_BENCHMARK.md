@@ -99,7 +99,8 @@ This report documents the **three prospective controlled experiments** behind th
 
 These findings directly drive [`keepalive.mjs`](../sidecars/cache-monitor/keepalive.mjs):
 1. **Channel**: Scheme D — same-model minimal ping + race-safe `conversationOnly: true` rollback.
-2. **Adaptive AIMD Controller**: Learns per-model TTL online; shrinks multiplicatively (`×0.65` to `90s` floor) on confirmed 2-Strike misses; relaxes cautiously (`+15%` to `600s` ceiling) after 10 clean hits.
+2. **Adaptive AIMD Controller**: Starts at `360s` (6 min) and learns per-model TTL online; shrinks multiplicatively (`×0.65` to `90s` floor) on confirmed 2-Strike misses; relaxes cautiously (`+15%` to `480s` ceiling) after 10 clean hits.
+   - *Additional live long-session observation*: On a heavily reused `~301K`-token desktop session during off-peak midday hours (`12:56 → 14:10 +08`, `4,433s` / `73.9m` of complete silence after AFK sleep), the first returning turn still achieved **`99.06%`** cache hit (`298,606 / 301,452`) with elevated TTFT (`11.1s` vs `~5s` hot), consistent with Google's tiered KV cache retention (up to 24h best-effort) during off-peak load.
 3. **2-Strike Anti-Replica-Hopping**: Debounces transient single misses without shrinking or tripping the breaker.
 4. **Automatic Circuit Breaker**: Pauses for 2 hours if misses persist at `90s` or if post-warm real turns repeatedly miss.
 5. **Safety Gates**: Runs only when `status === IDLE`, composer draft is empty, context `≥ 32K` tokens, and user idle duration is within `keepaliveMaxIdleMin` (default 25 min).
