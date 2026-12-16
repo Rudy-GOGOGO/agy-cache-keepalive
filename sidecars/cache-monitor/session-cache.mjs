@@ -61,6 +61,20 @@ export function matchPrice(modelStr = '') {
   return MODEL_PRICES[0];
 }
 
+export function normalizeModelKey(modelStr = '', modelEnum = null) {
+  const s = String(modelStr || '').trim().toLowerCase();
+  if (s) {
+    if (/neon/.test(s)) return 'gemini-4-neon';
+    if (/carbon/.test(s)) return 'gemini-4-carbon';
+    if (/argon/.test(s)) return 'gemini-4-argon';
+    if (/hydrogen/.test(s)) return 'gemini-4-hydrogen';
+    if (/opus/.test(s)) return 'claude-opus';
+    if (/sonnet/.test(s)) return 'claude-sonnet';
+    return s.replace(/[^a-z0-9._-]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'default';
+  }
+  return modelEnum ? `model-${modelEnum}` : 'default';
+}
+
 function appDataDir(home = homedir()) {
   return process.env.ANTIGRAVITY_APP_DATA_DIR || join(home, '.gemini', 'antigravity');
 }
@@ -93,14 +107,33 @@ function decodeGenRow(bytes) {
     }
     return indices;
   });
+  let sessionId = '';
+  for (const entry of usage.get(8) || []) {
+    if (entry instanceof Uint8Array) {
+      try {
+        const kv = fields(entry);
+        if (string(kv, 1) === 'sessionID') {
+          sessionId = string(kv, 2);
+          break;
+        }
+      } catch {}
+    }
+  }
   return {
     error: string(generation, 5),
     stepIndices,
+    modelEnum,
     modelName: string(chat, 21) || string(chat, 19) || KNOWN_MODEL_ENUMS.get(modelEnum) || '',
+    responseModel: string(chat, 19),
+    apiProvider: first(usage, 6, 0) || null,
     inputTokens: first(usage, 2, 0),
     cacheReadTokens: first(usage, 5, 0),
     outputTokens: first(usage, 3, 0),
-    contextUsedTokens: first(context, 1, 0)
+    thinkingTokens: first(usage, 9, 0),
+    responseTokens: first(usage, 10, 0),
+    ttftMs: milliseconds(first(chat, 11)),
+    contextUsedTokens: first(context, 1, 0),
+    sessionId
   };
 }
 
@@ -138,7 +171,7 @@ export function createSessionCacheReader(home = homedir()) {
   const convDir = join(appDataDir(home), 'conversations');
   const cache = new Map();
 
-  function readConversation(conversationId) {
+  function readConversation(conversationId, { bypassCache = false } = {}) {
     const cid = String(conversationId || '').trim();
     if (!cid || !VALID_ID_RE.test(cid)) return null;
     const dbPath = join(convDir, `${cid}.db`);
@@ -146,7 +179,7 @@ export function createSessionCacheReader(home = homedir()) {
 
     const stamp = `${statKey(dbPath)}|${statKey(`${dbPath}-wal`)}`;
     const cached = cache.get(cid);
-    if (cached && cached.stamp === stamp) return cached.snapshot;
+    if (!bypassCache && cached && cached.stamp === stamp) return cached.snapshot;
 
     let db;
     try {
@@ -154,7 +187,9 @@ export function createSessionCacheReader(home = homedir()) {
       db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=400;');
 
       const stepTimes = new Map();
+      let stepCount = 0;
       for (const row of db.prepare('SELECT idx, metadata FROM steps ORDER BY idx').all()) {
+        stepCount += 1;
         try {
           const f = fields(row.metadata);
           const ts = milliseconds(first(f, 8))
@@ -167,10 +202,13 @@ export function createSessionCacheReader(home = homedir()) {
 
       let latestTs = 0;
       let latestModel = '';
+      let latestModelEnum = null;
       let latestUsedTokens = 0;
       let latestHitPct = null;
+      let lastGen = null;
       let savedUsd = 0;
       let requestCount = 0;
+      const validGens = [];
 
       for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
         let gen;
@@ -191,17 +229,60 @@ export function createSessionCacheReader(home = homedir()) {
           if (t && t > genTs) genTs = t;
         }
         if (!genTs && stepTimes.size > 0) {
-          // Fallback to latest known step timestamp if stepIndices were absent.
           for (const t of stepTimes.values()) {
             if (t > genTs) genTs = t;
           }
         }
+        const hitPct = Math.round((gen.cacheReadTokens / totalIn) * 1000) / 10;
+        const genInfo = {
+          idx: row.idx,
+          modelName: gen.modelName,
+          modelEnum: gen.modelEnum,
+          modelKey: normalizeModelKey(gen.modelName || gen.responseModel, gen.modelEnum),
+          apiProvider: gen.apiProvider,
+          inputTokens: gen.inputTokens,
+          cacheReadTokens: gen.cacheReadTokens,
+          totalInput: totalIn,
+          outputTokens: gen.outputTokens,
+          thinkingTokens: gen.thinkingTokens,
+          ttftMs: gen.ttftMs ? Math.round(gen.ttftMs) : null,
+          hitPct,
+          sessionId: gen.sessionId,
+          timestampMs: genTs > 0 ? Math.round(genTs) : null
+        };
+        validGens.push(genInfo);
+
         if (genTs >= latestTs) {
           latestTs = genTs;
           latestModel = gen.modelName || latestModel;
+          latestModelEnum = gen.modelEnum || latestModelEnum;
           latestUsedTokens = gen.contextUsedTokens > 0 ? gen.contextUsedTokens : totalIn;
-          latestHitPct = Math.round((gen.cacheReadTokens / totalIn) * 1000) / 10;
+          latestHitPct = hitPct;
+          lastGen = genInfo;
         }
+      }
+
+      // Build recent consecutive same-model transitions for online empirical TTL estimation.
+      const recentTransitions = [];
+      for (let i = Math.max(1, validGens.length - 12); i < validGens.length; i++) {
+        const prev = validGens[i - 1];
+        const curr = validGens[i];
+        if (!prev.timestampMs || !curr.timestampMs) continue;
+        if (prev.modelKey !== curr.modelKey) continue;
+        const gapSec = Math.round((curr.timestampMs - prev.timestampMs) / 1000);
+        if (gapSec < 15 || gapSec > 7200) continue;
+        // Skip compaction drops where context shrank dramatically (<60% of previous totalInput).
+        if (prev.totalInput > 0 && curr.totalInput < prev.totalInput * 0.6) continue;
+        recentTransitions.push({
+          genIdx: curr.idx,
+          modelKey: curr.modelKey,
+          modelName: curr.modelName,
+          gapSec,
+          hitPct: curr.hitPct,
+          totalInput: curr.totalInput,
+          cacheReadTokens: curr.cacheReadTokens,
+          timestampMs: curr.timestampMs
+        });
       }
 
       const snapshot = {
@@ -209,9 +290,15 @@ export function createSessionCacheReader(home = homedir()) {
         lastRequestAtMs: latestTs > 0 ? Math.round(latestTs) : null,
         usedTokens: latestUsedTokens,
         modelName: latestModel,
+        modelEnum: latestModelEnum,
+        modelKey: normalizeModelKey(latestModel, latestModelEnum),
         lastHitPct: latestHitPct,
         savedUsd: Math.round(savedUsd * 1e6) / 1e6,
-        requestCount
+        requestCount,
+        stepCount,
+        genCount: requestCount,
+        lastGen,
+        recentTransitions
       };
       cache.set(cid, { stamp, snapshot });
       if (cache.size > 48) cache.delete(cache.keys().next().value);

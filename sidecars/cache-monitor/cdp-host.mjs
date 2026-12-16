@@ -115,12 +115,13 @@ function createCdpConnection(wsUrl, onBindingCalled, onClose) {
   });
 }
 
-export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, home = homedir(), onStatus } = {}) {
+export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, keepaliveEngine, home = homedir(), onStatus } = {}) {
   const uiCode = readFileSync(join(__dirname, 'inject-ui.js'), 'utf8');
   const bundleHash = createHash('sha256').update(`${version}\n${uiCode}`).digest('hex').slice(0, 12);
   const clients = new Map();
   let stopped = false;
   let polling = false;
+  let scheduling = false;
   let lastPort = null;
   let lastError = '';
 
@@ -148,7 +149,14 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
 
   async function broadcastSettings(nextSettings) {
     const prefs = readDisplayPrefs(home);
-    const expr = `globalThis.__agyCacheToolSync?.(${JSON.stringify({ settings: nextSettings, prefs })})`;
+    const expr = `globalThis.__agyCacheToolSync?.(${JSON.stringify({ settings: nextSettings, prefs, forceRefresh: true })})`;
+    for (const client of clients.values()) {
+      client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+    }
+  }
+
+  function broadcastRefresh() {
+    const expr = `globalThis.__agyCacheToolSync?.(${JSON.stringify({ forceRefresh: true })})`;
     for (const client of clients.values()) {
       client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
     }
@@ -161,11 +169,15 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
     if (!id || !method) return;
     try {
       if (method === 'state') {
-        const snapshot = params.conversationId ? sessionReader.readConversation(params.conversationId) : null;
+        const settings = settingsStore.get();
+        const rawSnap = params.conversationId ? sessionReader.readConversation(params.conversationId) : null;
+        const snapshot = rawSnap && keepaliveEngine
+          ? keepaliveEngine.augmentSnapshot(rawSnap, settings)
+          : rawSnap;
         await replyToClient(client, id, {
           ok: true,
           snapshot,
-          settings: settingsStore.get(),
+          settings,
           prefs: readDisplayPrefs(home)
         });
       } else if (method === 'settings.set') {
@@ -176,6 +188,27 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
         const next = settingsStore.reset();
         await replyToClient(client, id, { ok: true, settings: next });
         await broadcastSettings(next);
+      } else if (method === 'keepalive.trigger') {
+        if (!keepaliveEngine || !params.conversationId) {
+          await replyToClient(client, id, { ok: false, error: 'Missing conversationId' });
+          return;
+        }
+        const settings = settingsStore.get();
+        const result = await keepaliveEngine.executeProbe({
+          client,
+          convId: params.conversationId,
+          sessionReader,
+          settings,
+          manual: true,
+          onBroadcast: broadcastRefresh
+        });
+        const rawSnap = sessionReader.readConversation(params.conversationId, { bypassCache: true });
+        const snapshot = rawSnap ? keepaliveEngine.augmentSnapshot(rawSnap, settings) : null;
+        await replyToClient(client, id, { ...result, snapshot });
+      } else if (method === 'keepalive.resetBreaker') {
+        keepaliveEngine?.resetBreaker(params.modelKey || '');
+        await replyToClient(client, id, { ok: true });
+        broadcastRefresh();
       } else {
         await replyToClient(client, id, { ok: false, error: 'Unknown method' });
       }
@@ -239,7 +272,6 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
           if (!client) {
             await attach(target);
           } else {
-            // Only re-inject when renderer actually reloaded or bundleHash changed (zero false-positive flicker).
             const check = await client.send('Runtime.evaluate', {
               expression: `location.origin===${JSON.stringify(origin)} ? (!globalThis.__agyCacheTool || globalThis.__agyCacheTool.bundleHash!==${JSON.stringify(bundleHash)}) : false`,
               returnByValue: true
@@ -268,12 +300,59 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
     }
   }
 
+  async function runKeepAliveTick() {
+    if (stopped || scheduling || !keepaliveEngine || clients.size === 0) return;
+    const settings = settingsStore.get();
+    if (!settings.enabled || !settings.keepaliveEnabled) return;
+
+    scheduling = true;
+    try {
+      const checkedConvs = new Set();
+      for (const client of clients.values()) {
+        let convId = '';
+        try {
+          const r = await client.send('Runtime.evaluate', {
+            expression: `(location.pathname.match(/^\\/(?:c|conversation|conversations)\\/([a-zA-Z0-9_-]+)/) || [])[1] || ''`,
+            returnByValue: true
+          }, 4000);
+          convId = String(r?.result?.value || '').trim();
+        } catch {
+          continue;
+        }
+        if (!convId || checkedConvs.has(convId)) continue;
+        checkedConvs.add(convId);
+
+        const rawSnap = sessionReader.readConversation(convId);
+        if (!rawSnap) continue;
+        const live = await keepaliveEngine.inspectRendererLiveState(client, convId).catch(() => null);
+        const view = keepaliveEngine.getConversationKeepAliveView(rawSnap, settings, live);
+        if (view?.shouldProbe) {
+          await keepaliveEngine.executeProbe({
+            client,
+            convId,
+            sessionReader,
+            settings,
+            manual: false,
+            onBroadcast: broadcastRefresh
+          });
+        }
+      }
+    } catch (err) {
+      onStatus?.(`keepalive tick error: ${err?.message || err}`);
+    } finally {
+      scheduling = false;
+    }
+  }
+
   const timer = setInterval(() => { void poll(); }, 5000);
   timer.unref?.();
+  const keepaliveTimer = setInterval(() => { void runKeepAliveTick(); }, 15000);
+  keepaliveTimer.unref?.();
   void poll();
 
   return {
     broadcastSettings,
+    broadcastRefresh,
     health() {
       return {
         connectedWindows: clients.size,
@@ -285,6 +364,7 @@ export function startCdpHost({ version = '1.0.0', settingsStore, sessionReader, 
     async stop() {
       stopped = true;
       clearInterval(timer);
+      clearInterval(keepaliveTimer);
       for (const client of clients.values()) {
         try {
           if (client.scriptId) {

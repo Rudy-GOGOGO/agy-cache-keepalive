@@ -9,8 +9,13 @@ export const POPOVER_TRIGGERS = Object.freeze(['hover', 'click']);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
-  ttlSec: 300,
-  warnSec: 45,
+  keepaliveEnabled: true,
+  keepaliveAdaptive: true,
+  keepaliveIntervalSec: 240,
+  keepaliveMinContextTokens: 32000,
+  keepaliveMaxIdleMin: 25,
+  ttlSec: 480,
+  warnSec: 60,
   labelMode: 'countdown',
   hideWhenCold: true,
   popoverTrigger: 'hover',
@@ -27,6 +32,9 @@ export function isValidSetting(key, value) {
   if (!Object.hasOwn(DEFAULT_SETTINGS, key)) return false;
   if (key === 'ttlSec') return Number.isInteger(value) && value >= 60 && value <= 7200;
   if (key === 'warnSec') return Number.isInteger(value) && value >= 0 && value <= 1800;
+  if (key === 'keepaliveIntervalSec') return Number.isInteger(value) && value >= 90 && value <= 900;
+  if (key === 'keepaliveMinContextTokens') return Number.isInteger(value) && value >= 4000 && value <= 500000;
+  if (key === 'keepaliveMaxIdleMin') return Number.isInteger(value) && value >= 5 && value <= 180;
   if (key === 'labelMode') return LABEL_MODES.includes(value);
   if (key === 'popoverTrigger') return POPOVER_TRIGGERS.includes(value);
   return typeof value === 'boolean';
@@ -41,7 +49,7 @@ export function normalizeSettings(raw = {}) {
   return out;
 }
 
-function atomicWriteJson(filePath, obj) {
+export function atomicWriteJson(filePath, obj) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });

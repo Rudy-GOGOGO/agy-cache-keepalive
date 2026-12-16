@@ -1,6 +1,6 @@
 (() => {
   const boot = globalThis.__agyCacheToolBoot || {};
-  const VERSION = String(boot.version || '1.0.0');
+  const VERSION = String(boot.version || '2.0.0');
   const BUNDLE_HASH = String(boot.bundleHash || '');
 
   if (globalThis.__agyCacheTool?.version === VERSION && (!BUNDLE_HASH || globalThis.__agyCacheTool?.bundleHash === BUNDLE_HASH)) {
@@ -12,6 +12,7 @@
   const EXT_ROOT_ATTR = 'data-agy-ext-root';
   const EXT_ROOT_VAL = 'cache-tool';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const KEEPALIVE_MARKER = '[cache-keepalive]';
 
   const MODEL_PRICES = [
     { key: 'carbon', match: /carbon|argon/i, name: 'Gemini 4 Carbon', input: 4.0, cache: 0.20, output: 20.0 },
@@ -24,8 +25,13 @@
 
   let settings = {
     enabled: true,
-    ttlSec: 300,
-    warnSec: 45,
+    keepaliveEnabled: true,
+    keepaliveAdaptive: true,
+    keepaliveIntervalSec: 240,
+    keepaliveMinContextTokens: 32000,
+    keepaliveMaxIdleMin: 25,
+    ttlSec: 480,
+    warnSec: 60,
     labelMode: 'countdown',
     hideWhenCold: true,
     popoverTrigger: 'hover',
@@ -44,6 +50,9 @@
   const pendingReqs = new Map();
   const stateByConv = new Map();
   const inflightConv = new Set();
+  const activeProbes = new Set();
+  let manualTriggerBusy = false;
+  let manualFeedback = '';
   let lastPolledConv = '';
   let lastPolledAt = 0;
 
@@ -108,12 +117,18 @@
   }
 
   function formatTtl(sec) {
-    if (sec >= 3600 && sec % 3600 === 0) return txt(`${sec / 3600} 小时`, `${sec / 3600}h`);
-    if (sec >= 60 && sec % 60 === 0) return txt(`${sec / 60} 分钟`, `${sec / 60}m`);
-    return txt(`${sec} 秒`, `${sec}s`);
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s >= 3600 && s % 3600 === 0) return txt(`${s / 3600} 小时`, `${s / 3600}h`);
+    if (s >= 60 && s % 60 === 0) return txt(`${s / 60} 分钟`, `${s / 60}m`);
+    if (s >= 60) {
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return txt(`${m}分${r}秒`, `${m}m${r}s`);
+    }
+    return txt(`${s} 秒`, `${s}s`);
   }
 
-  function sendHost(method, params = {}) {
+  function sendHost(method, params = {}, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
       if (disposed || typeof globalThis.__agyCacheToolHost !== 'function') {
         reject(new Error('Host unavailable'));
@@ -123,7 +138,7 @@
       const timer = setTimeout(() => {
         pendingReqs.delete(id);
         reject(new Error('Timeout'));
-      }, 6000);
+      }, timeoutMs);
       pendingReqs.set(id, { resolve, reject, timer });
       try {
         globalThis.__agyCacheToolHost(JSON.stringify({ id, method, params }));
@@ -151,8 +166,44 @@
     if (data.prefs && typeof data.prefs === 'object') {
       prefs = { ...prefs, ...data.prefs };
     }
+    if (data.forceRefresh) {
+      void fetchCurrentState(true);
+    }
     syncUi();
     if (popOpen) renderPopoverContent();
+  };
+
+  // Mask transient [cache-keepalive] user bubble & trailing assistant bubble only during the ~2.5s probe flight.
+  function maskTransientKeepAliveSteps() {
+    const cid = currentConvId();
+    const isProbingHere = Boolean(cid && activeProbes.has(cid));
+    const userSteps = document.querySelectorAll('[data-testid="user-input-step"]');
+    for (const el of userSteps) {
+      const text = String(el.textContent || '');
+      if (text.includes(KEEPALIVE_MARKER)) {
+        const turnBox = el.closest('[data-step-index]') || el.parentElement;
+        if (turnBox) {
+          turnBox.setAttribute('data-ptmod-ka-hidden', isProbingHere ? '1' : '0');
+          if (isProbingHere && turnBox.nextElementSibling) {
+            turnBox.nextElementSibling.setAttribute('data-ptmod-ka-hidden', '1');
+          }
+        }
+      }
+    }
+    if (!isProbingHere) {
+      for (const el of document.querySelectorAll('[data-ptmod-ka-hidden="1"]')) {
+        el.removeAttribute('data-ptmod-ka-hidden');
+      }
+    }
+  }
+
+  globalThis.__agyCacheToolProbeState = info => {
+    if (disposed || !info?.convId) return;
+    if (info.active) activeProbes.add(info.convId);
+    else activeProbes.delete(info.convId);
+    maskTransientKeepAliveSteps();
+    syncUi();
+    if (popOpen && !popShowSettings) renderPopoverContent();
   };
 
   function injectStyle() {
@@ -160,6 +211,13 @@
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
+      [data-ptmod-ka-hidden="1"] {
+        display: none !important;
+      }
+      @keyframes ptmod-ka-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.45; }
+      }
       .ptmod-cache-host {
         display: inline-flex;
         align-items: center;
@@ -189,6 +247,9 @@
         width: 28px;
         padding: 0;
       }
+      .ptmod-cache-btn.is-probing {
+        animation: ptmod-ka-pulse 1.1s ease-in-out infinite;
+      }
       .ptmod-cache-btn:hover {
         background: color-mix(in srgb, var(--foreground, #fff) 7%, transparent);
       }
@@ -198,9 +259,9 @@
         pointer-events: auto;
       }
       .ptmod-cache-pop {
-        width: 274px;
+        width: 294px;
         max-width: calc(100vw - 16px);
-        max-height: 78vh;
+        max-height: 80vh;
         overflow-y: auto;
         padding: 10px;
         border-radius: 12px;
@@ -235,7 +296,7 @@
         border-radius: 999px;
         transition: width 0.35s linear;
       }
-      .ptmod-cache-cost-box {
+      .ptmod-cache-box {
         margin-top: 8px;
         padding: 7px 9px;
         border-radius: 8px;
@@ -267,8 +328,17 @@
         border: 1px solid color-mix(in srgb, var(--border, #444) 75%, transparent);
         cursor: pointer;
       }
-      .ptmod-cache-action-btn:hover {
+      .ptmod-cache-action-btn:hover:not(:disabled) {
         background: color-mix(in srgb, var(--foreground, #fff) 10%, transparent);
+      }
+      .ptmod-cache-action-btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .ptmod-cache-action-btn.is-primary {
+        color: var(--success, #10b981);
+        border-color: color-mix(in srgb, var(--success, #10b981) 40%, transparent);
+        background: color-mix(in srgb, var(--success, #10b981) 12%, transparent);
       }
       .ptmod-cache-settings {
         margin-top: 8px;
@@ -286,7 +356,7 @@
         font-size: 11.5px;
       }
       .ptmod-cache-select {
-        max-width: 132px;
+        max-width: 138px;
         padding: 3px 6px;
         border-radius: 6px;
         font-size: 11.5px;
@@ -305,7 +375,7 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function makeSvgIcon(status, progress) {
+  function makeSvgIcon(status, progress, kaArmed) {
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('width', '16');
     svg.setAttribute('height', '16');
@@ -327,8 +397,8 @@
     track.setAttribute('stroke-opacity', status === 'expired' ? '0.32' : '0.18');
     svg.appendChild(track);
 
-    if (status === 'valid' || status === 'expiring') {
-      const arc = Math.max(0.04, Math.min(1, progress)) * circ;
+    if (status === 'valid' || status === 'expiring' || status === 'probing') {
+      const arc = Math.max(0.04, Math.min(1, status === 'probing' ? 0.72 : progress)) * circ;
       const ring = document.createElementNS(SVG_NS, 'circle');
       ring.setAttribute('cx', '12');
       ring.setAttribute('cy', '12');
@@ -344,26 +414,46 @@
     bolt.setAttribute('fill', 'currentColor');
     bolt.setAttribute('stroke', 'none');
     svg.appendChild(bolt);
+
+    if (kaArmed) {
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('cx', '19.5');
+      dot.setAttribute('cy', '4.5');
+      dot.setAttribute('r', '2.4');
+      dot.setAttribute('fill', 'currentColor');
+      dot.setAttribute('stroke', 'none');
+      svg.appendChild(dot);
+    }
     return svg;
   }
 
   function computeState() {
     const cid = currentConvId();
     const snap = cid ? stateByConv.get(cid) : null;
-    const ttlSec = Number.isInteger(settings.ttlSec) && settings.ttlSec >= 60 ? settings.ttlSec : 300;
-    const warnRaw = Number.isInteger(settings.warnSec) && settings.warnSec >= 0 ? settings.warnSec : 45;
+    const ka = snap?.keepalive || null;
+    const ttlSec = settings.keepaliveAdaptive && Number(snap?.effectiveTtlSec) >= 60
+      ? Number(snap.effectiveTtlSec)
+      : (Number.isInteger(settings.ttlSec) && settings.ttlSec >= 60 ? settings.ttlSec : 480);
+    const warnRaw = Number.isInteger(settings.warnSec) && settings.warnSec >= 0 ? settings.warnSec : 60;
     const warnSec = warnRaw > 0 ? Math.min(warnRaw, Math.max(0, ttlSec - 1)) : 0;
-    const reqTs = Number(snap?.lastRequestAtMs) || 0;
+    const reqTs = Number(snap?.effectiveLastWarmAtMs || snap?.lastRequestAtMs) || 0;
     const usedTok = Number(snap?.usedTokens) || 0;
+    const isProbing = Boolean((cid && activeProbes.has(cid)) || ka?.state === 'probing');
 
     if (!cid || !(reqTs > 0) || !(usedTok > 0)) {
-      return { cid, status: 'cold', remainingSec: null, progress: 0, ttlSec, warnSec, usedTok: 0, snap };
+      return { cid, status: 'cold', remainingSec: null, progress: 0, ttlSec, warnSec, usedTok: 0, snap, ka, isProbing: false };
     }
     const elapsedSec = Math.max(0, Math.floor((Date.now() - reqTs) / 1000));
     const remainingSec = Math.max(0, ttlSec - elapsedSec);
     const progress = ttlSec > 0 ? Math.max(0, Math.min(1, remainingSec / ttlSec)) : 0;
-    const status = elapsedSec >= ttlSec ? 'expired' : (warnSec > 0 && remainingSec <= warnSec) ? 'expiring' : 'valid';
-    return { cid, status, remainingSec, progress, ttlSec, warnSec, usedTok, snap };
+    const status = isProbing
+      ? 'probing'
+      : elapsedSec >= ttlSec
+        ? 'expired'
+        : (warnSec > 0 && remainingSec <= warnSec)
+          ? 'expiring'
+          : 'valid';
+    return { cid, status, remainingSec, progress, ttlSec, warnSec, usedTok, snap, ka, isProbing };
   }
 
   function findPrimaryComposerAnchor() {
@@ -420,12 +510,12 @@
     const rect = triggerBtn.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
-    const width = Math.min(274, vw - 16);
+    const width = Math.min(294, vw - 16);
     const right = Math.max(8, Math.min(vw - width - 8, Math.round(vw - rect.right)));
     const spaceAbove = rect.top - 12;
     const spaceBelow = vh - rect.bottom - 12;
     popWrap.style.right = `${right}px`;
-    if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+    if (spaceAbove >= 240 || spaceAbove >= spaceBelow) {
       popWrap.style.top = '';
       popWrap.style.bottom = `${Math.max(8, Math.round(vh - rect.top))}px`;
       popWrap.style.paddingBottom = '8px';
@@ -445,10 +535,68 @@
     void sendHost('settings.set', { patch }).catch(() => {});
   }
 
+  function describeKeepAliveState(ka) {
+    if (!settings.keepaliveEnabled) return { label: txt('主动保活已关闭', 'Keep-Alive Off'), color: 'var(--muted-foreground, #888)' };
+    if (!ka) return { label: txt('等待会话数据', 'Waiting for data'), color: 'var(--muted-foreground, #888)' };
+    switch (ka.state) {
+      case 'probing':
+        return { label: txt('正在静默保活…', 'Keeping warm…'), color: 'var(--success, #10b981)' };
+      case 'armed':
+      case 'due': {
+        const rem = ka.nextProbeAtMs ? Math.max(0, Math.ceil((ka.nextProbeAtMs - Date.now()) / 1000)) : 0;
+        return {
+          label: rem > 0 ? txt(`自动保活 · ${formatCountdown(rem)} 后续期`, `Armed · probe in ${formatCountdown(rem)}`) : txt('自动保活就绪', 'Armed · due now'),
+          color: 'var(--success, #10b981)'
+        };
+      }
+      case 'deferred_typing':
+        return { label: txt('检测到输入草稿，已顺延', 'Paused while typing'), color: 'var(--warning, #f59e0b)' };
+      case 'deferred_busy':
+        return { label: txt('对话执行中，自动顺延', 'Conversation running'), color: 'var(--muted-foreground, #888)' };
+      case 'below_min_tokens':
+        return { label: txt(`上下文 < ${formatTokens(settings.keepaliveMinContextTokens)}，暂不保活`, `< ${formatTokens(settings.keepaliveMinContextTokens)} tok, skipped`), color: 'var(--muted-foreground, #888)' };
+      case 'paused_afk':
+        return { label: txt(`已达 ${settings.keepaliveMaxIdleMin}m 空闲上限，自动休眠`, `Idle > ${settings.keepaliveMaxIdleMin}m, sleeping`), color: 'var(--muted-foreground, #888)' };
+      case 'already_expired':
+        return { label: txt('缓存已过期，发新消息后恢复保活', 'Expired; resumes on next turn'), color: 'var(--muted-foreground, #888)' };
+      case 'breaker':
+        return { label: txt('已熔断保护（可手动重置）', 'Circuit breaker active'), color: 'var(--error, #ef4444)' };
+      default:
+        return { label: txt('自动保活待命', 'Keep-Alive Standby'), color: 'var(--muted-foreground, #888)' };
+    }
+  }
+
+  async function triggerManualKeepAlive() {
+    const cid = currentConvId();
+    if (!cid || manualTriggerBusy) return;
+    manualTriggerBusy = true;
+    manualFeedback = txt('正在静默保活并回滚…', 'Probing & reverting…');
+    renderPopoverContent();
+    try {
+      const res = await sendHost('keepalive.trigger', { conversationId: cid }, 55000);
+      if (res?.snapshot) stateByConv.set(cid, res.snapshot);
+      if (res?.ok) {
+        manualFeedback = txt(
+          `保活成功：命中 ${res.hitPct}% · 输出 ${res.outputTokens} tok${res.reverted ? ' · 已静默回滚' : ''}`,
+          `Renewed: ${res.hitPct}% hit · ${res.outputTokens} out tok${res.reverted ? ' · reverted' : ''}`
+        );
+      } else {
+        manualFeedback = res?.error || txt('保活失败', 'Probe failed');
+      }
+    } catch (err) {
+      manualFeedback = err?.message || txt('请求超时', 'Request timed out');
+    } finally {
+      manualTriggerBusy = false;
+      syncUi();
+      if (popOpen) renderPopoverContent();
+    }
+  }
+
   function renderPopoverContent() {
     if (!popCard) return;
     popCard.replaceChildren();
     const st = computeState();
+    const ka = st.ka;
     const activeModelEl = mountedAnchor?.model;
     const modelLabel = (activeModelEl?.textContent || '').trim() || st.snap?.modelName || '';
     const price = matchPrice(modelLabel);
@@ -461,35 +609,42 @@
     const ttlLabel = formatTtl(st.ttlSec);
     const shouldTick = st.status === 'valid' || st.status === 'expiring';
 
-    const meta = st.status === 'valid'
+    const meta = st.status === 'probing'
       ? {
           color: 'var(--success, #10b981)',
-          bg: 'color-mix(in srgb, var(--success, #10b981) 12%, transparent)',
-          title: txt('缓存有效', 'Cache Fresh'),
-          desc: invRatio > 1
-            ? txt(`趁热追问享 ${discountPct}% 折扣（原价 1/${invRatio}）`, `Next turn gets ${discountPct}% off (1/${invRatio}x)`)
-            : txt('下轮输入可复用前缀缓存', 'Next turn can reuse prefix cache')
+          bg: 'color-mix(in srgb, var(--success, #10b981) 14%, transparent)',
+          title: txt('静默保活中', 'Keeping Cache Warm'),
+          desc: txt('正在续期前缀缓存并自动静默回滚，不污染聊天记录', 'Refreshing prefix cache with silent conversation-only revert')
         }
-      : st.status === 'expiring'
+      : st.status === 'valid'
         ? {
-            color: 'var(--warning, #f59e0b)',
-            bg: 'color-mix(in srgb, var(--warning, #f59e0b) 13%, transparent)',
-            title: txt('即将过期', 'Expiring Soon'),
-            desc: txt(`临近 ${ttlLabel} 边界，超时后将按全价冷读`, `Approaching ${ttlLabel} TTL; expiry falls back to cold input`)
+            color: 'var(--success, #10b981)',
+            bg: 'color-mix(in srgb, var(--success, #10b981) 12%, transparent)',
+            title: txt('缓存有效', 'Cache Fresh'),
+            desc: invRatio > 1
+              ? txt(`趁热追问享 ${discountPct}% 折扣（原价 1/${invRatio}）`, `Next turn gets ${discountPct}% off (1/${invRatio}x)`)
+              : txt('下轮输入可复用前缀缓存', 'Next turn can reuse prefix cache')
           }
-        : st.status === 'expired'
+        : st.status === 'expiring'
           ? {
-              color: 'var(--error, #ef4444)',
-              bg: 'color-mix(in srgb, var(--error, #ef4444) 13%, transparent)',
-              title: txt('缓存已过期', 'Cache Expired'),
-              desc: txt(`已超 ${ttlLabel} 保鲜期，下轮将重新冷读`, `Past ${ttlLabel} TTL; next turn pays full cold input`)
+              color: 'var(--warning, #f59e0b)',
+              bg: 'color-mix(in srgb, var(--warning, #f59e0b) 13%, transparent)',
+              title: txt('即将过期', 'Expiring Soon'),
+              desc: txt(`临近 ${ttlLabel} 边界，超时后将按全价冷读`, `Approaching ${ttlLabel} TTL; expiry falls back to cold input`)
             }
-          : {
-              color: 'var(--muted-foreground, #888)',
-              bg: 'var(--secondary, #2a2a30)',
-              title: txt('尚未建立缓存', 'No Active Cache'),
-              desc: txt(`发出首条消息后建立 ${ttlLabel} 前缀缓存`, `Send a message to populate ${ttlLabel} cache`)
-            };
+          : st.status === 'expired'
+            ? {
+                color: 'var(--error, #ef4444)',
+                bg: 'color-mix(in srgb, var(--error, #ef4444) 13%, transparent)',
+                title: txt('缓存已过期', 'Cache Expired'),
+                desc: txt(`已超 ${ttlLabel} 窗口，下轮将重新冷读`, `Past ${ttlLabel} TTL; next turn pays full cold input`)
+              }
+            : {
+                color: 'var(--muted-foreground, #888)',
+                bg: 'var(--secondary, #2a2a30)',
+                title: txt('尚未建立缓存', 'No Active Cache'),
+                desc: txt(`发出首条消息后建立 ${ttlLabel} 前缀缓存`, `Send a message to populate ${ttlLabel} cache`)
+              };
 
     const statusBox = document.createElement('div');
     statusBox.className = 'ptmod-cache-status-box';
@@ -546,9 +701,78 @@
     statusBox.appendChild(descEl);
     popCard.appendChild(statusBox);
 
+    // Active Keep-Alive Status & Adaptive Telemetry Card
+    const kaBox = document.createElement('div');
+    kaBox.className = 'ptmod-cache-box';
+    const kaInfo = describeKeepAliveState(ka);
+
+    const kaTop = document.createElement('div');
+    kaTop.className = 'ptmod-cache-row';
+    const kaTitle = document.createElement('span');
+    kaTitle.style.fontWeight = '600';
+    kaTitle.style.color = kaInfo.color;
+    kaTitle.textContent = kaInfo.label;
+
+    const kaSwitch = document.createElement('input');
+    kaSwitch.type = 'checkbox';
+    kaSwitch.className = 'ptmod-cache-check';
+    kaSwitch.checked = Boolean(settings.keepaliveEnabled);
+    kaSwitch.title = txt('开关主动保活', 'Toggle active keep-alive');
+    kaSwitch.addEventListener('change', () => {
+      updateSetting({ keepaliveEnabled: kaSwitch.checked });
+    });
+    kaTop.append(kaTitle, kaSwitch);
+    kaBox.appendChild(kaTop);
+
+    if (ka) {
+      const kaMetaRow = document.createElement('div');
+      kaMetaRow.className = 'ptmod-cache-row';
+      kaMetaRow.style.color = 'var(--muted-foreground, #888)';
+      const leftMeta = document.createElement('span');
+      leftMeta.textContent = settings.keepaliveAdaptive
+        ? txt(`自适应周期 ${formatTtl(ka.effectiveIntervalSec)} · 学习 TTL ${formatTtl(ka.effectiveTtlSec)}`, `Adaptive ${formatTtl(ka.effectiveIntervalSec)} · TTL ~${formatTtl(ka.effectiveTtlSec)}`)
+        : txt(`固定周期 ${formatTtl(ka.effectiveIntervalSec)}`, `Fixed ${formatTtl(ka.effectiveIntervalSec)}`);
+      const rightRate = document.createElement('span');
+      rightRate.textContent = ka.recentHitRatePct != null
+        ? txt(`命中 ${ka.recentHitRatePct}%`, `${ka.recentHitRatePct}% hit`)
+        : txt('学习中', 'Learning');
+      kaMetaRow.append(leftMeta, rightRate);
+      kaBox.appendChild(kaMetaRow);
+
+      if (ka.lastProbeHitPct != null) {
+        const lastRow = document.createElement('div');
+        lastRow.className = 'ptmod-cache-row';
+        lastRow.style.color = 'var(--muted-foreground, #888)';
+        const l = document.createElement('span');
+        l.textContent = txt(`最近保活命中 ${ka.lastProbeHitPct}%`, `Last probe ${ka.lastProbeHitPct}% hit`);
+        const r = document.createElement('span');
+        r.textContent = txt(`本会话 ${ka.convProbeCount} 次`, `${ka.convProbeCount} probes`);
+        lastRow.append(l, r);
+        kaBox.appendChild(lastRow);
+      }
+
+      if (ka.state === 'breaker' && ka.breakerReason) {
+        const errEl = document.createElement('div');
+        errEl.style.color = 'var(--error, #ef4444)';
+        errEl.style.fontSize = '10.8px';
+        errEl.textContent = ka.breakerReason;
+        kaBox.appendChild(errEl);
+      }
+    }
+
+    if (manualFeedback) {
+      const fbEl = document.createElement('div');
+      fbEl.style.color = 'var(--foreground, #ddd)';
+      fbEl.style.fontSize = '10.8px';
+      fbEl.style.paddingTop = '2px';
+      fbEl.textContent = manualFeedback;
+      kaBox.appendChild(fbEl);
+    }
+    popCard.appendChild(kaBox);
+
     if (st.usedTok > 0) {
       const costBox = document.createElement('div');
-      costBox.className = 'ptmod-cache-cost-box';
+      costBox.className = 'ptmod-cache-box';
 
       const r1 = document.createElement('div');
       r1.className = 'ptmod-cache-row';
@@ -622,10 +846,29 @@
     const actions = document.createElement('div');
     actions.className = 'ptmod-cache-actions';
 
+    if (ka?.state === 'breaker') {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'ptmod-cache-action-btn is-primary';
+      resetBtn.textContent = txt('重置熔断', 'Reset breaker');
+      resetBtn.addEventListener('click', () => {
+        void sendHost('keepalive.resetBreaker', { modelKey: ka.modelKey }).then(() => fetchCurrentState(true)).catch(() => {});
+      });
+      actions.appendChild(resetBtn);
+    } else if (st.usedTok > 0) {
+      const probeBtn = document.createElement('button');
+      probeBtn.type = 'button';
+      probeBtn.className = 'ptmod-cache-action-btn is-primary';
+      probeBtn.disabled = manualTriggerBusy || st.isProbing;
+      probeBtn.textContent = manualTriggerBusy || st.isProbing ? txt('保活中…', 'Probing…') : txt('立即保活', 'Keep Warm');
+      probeBtn.addEventListener('click', () => { void triggerManualKeepAlive(); });
+      actions.appendChild(probeBtn);
+    }
+
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.className = 'ptmod-cache-action-btn';
-    settingsBtn.textContent = popShowSettings ? txt('收起设置', 'Hide settings') : txt('缓存设置', 'Settings');
+    settingsBtn.textContent = popShowSettings ? txt('收起', 'Close') : txt('设置', 'Settings');
     settingsBtn.addEventListener('click', () => {
       popShowSettings = !popShowSettings;
       renderPopoverContent();
@@ -636,7 +879,7 @@
     const disableBtn = document.createElement('button');
     disableBtn.type = 'button';
     disableBtn.className = 'ptmod-cache-action-btn';
-    disableBtn.textContent = txt('隐藏胶囊', 'Hide pill');
+    disableBtn.textContent = txt('隐藏', 'Hide');
     disableBtn.addEventListener('click', () => {
       closePopover();
       updateSetting({ enabled: false });
@@ -685,21 +928,31 @@
         box.appendChild(row);
       };
 
-      addSelect(txt('有效窗口', 'TTL window'), 'ttlSec', settings.ttlSec, [
+      addCheck(txt('自适应策略（跟调 TTL）', 'Adaptive AIMD TTL'), 'keepaliveAdaptive', settings.keepaliveAdaptive);
+
+      addSelect(txt('保活周期（基准）', 'Keep-alive interval'), 'keepaliveIntervalSec', settings.keepaliveIntervalSec, [
+        [120, txt('2 分钟', '2 min')],
         [180, txt('3 分钟', '3 min')],
+        [240, txt('4 分钟（推荐）', '4 min (Rec)')],
         [300, txt('5 分钟', '5 min')],
-        [600, txt('10 分钟', '10 min')],
-        [900, txt('15 分钟', '15 min')],
-        [3600, txt('1 小时', '1 hour')]
+        [360, txt('6 分钟', '6 min')],
+        [480, txt('8 分钟', '8 min')]
       ], true);
 
-      addSelect(txt('临近过期预警', 'Warn lead'), 'warnSec', settings.warnSec, [
-        [0, txt('关闭（全程绿色）', 'Off (stay green)')],
-        [30, txt('30 秒', '30s')],
-        [45, txt('45 秒', '45s')],
-        [60, txt('60 秒', '60s')],
-        [90, txt('90 秒', '90s')],
-        [120, txt('2 分钟', '2 min')]
+      addSelect(txt('最小上下文门槛', 'Min context tokens'), 'keepaliveMinContextTokens', settings.keepaliveMinContextTokens, [
+        [16000, '16K tok'],
+        [32000, '32K tok'],
+        [50000, '50K tok'],
+        [80000, '80K tok'],
+        [100000, '100K tok']
+      ], true);
+
+      addSelect(txt('空闲自动休眠', 'Max idle cutoff'), 'keepaliveMaxIdleMin', settings.keepaliveMaxIdleMin, [
+        [10, txt('10 分钟', '10 min')],
+        [20, txt('20 分钟', '20 min')],
+        [25, txt('25 分钟（推荐）', '25 min (Rec)')],
+        [45, txt('45 分钟', '45 min')],
+        [60, txt('60 分钟', '60 min')]
       ], true);
 
       addSelect(txt('显示内容', 'Label style'), 'labelMode', settings.labelMode, [
@@ -812,7 +1065,6 @@
       });
     }
 
-    // Insert right after Powertools ring (if present) or directly after the model selector anchor.
     const ptRing = found.parent.querySelector(':scope > [data-agy-powertools-root="ring"]');
     const refNode = ptRing ? ptRing.nextSibling : found.anchor.nextSibling;
     if (hostEl.parentElement !== found.parent || (refNode !== hostEl && hostEl.nextSibling !== refNode)) {
@@ -824,6 +1076,7 @@
 
   function syncUi() {
     if (disposed) return;
+    maskTransientKeepAliveSteps();
     if (!settings.enabled) {
       unmountTrigger();
       stopTick();
@@ -842,7 +1095,7 @@
 
     const color = settings.mutedColor
       ? 'var(--muted-foreground, #888)'
-      : st.status === 'valid'
+      : st.status === 'valid' || st.status === 'probing'
         ? 'var(--success, #10b981)'
         : st.status === 'expiring'
           ? 'var(--warning, #f59e0b)'
@@ -853,26 +1106,30 @@
     const countdownStr = (st.status === 'valid' || st.status === 'expiring') && st.remainingSec != null
       ? formatCountdown(st.remainingSec)
       : '';
-    const labelText = st.status === 'expired'
-      ? txt('过期', 'Expired')
-      : st.status === 'cold'
-        ? txt('未缓存', 'No Cache')
-        : settings.labelMode === 'status'
-          ? (st.status === 'expiring' ? txt('即将过期', 'Expiring') : txt('缓存有效', 'Cache OK'))
-          : settings.labelMode === 'both'
-            ? `${st.status === 'expiring' ? txt('将过期', 'Warn') : txt('有效', 'OK')} ${countdownStr}`
-            : countdownStr;
+    const labelText = st.status === 'probing'
+      ? txt('保活中', 'Warming')
+      : st.status === 'expired'
+        ? txt('过期', 'Expired')
+        : st.status === 'cold'
+          ? txt('未缓存', 'No Cache')
+          : settings.labelMode === 'status'
+            ? (st.status === 'expiring' ? txt('即将过期', 'Expiring') : txt('缓存有效', 'Cache OK'))
+            : settings.labelMode === 'both'
+              ? `${st.status === 'expiring' ? txt('将过期', 'Warn') : txt('有效', 'OK')} ${countdownStr}`
+              : countdownStr;
 
+    const kaArmed = Boolean(settings.keepaliveEnabled && (st.ka?.state === 'armed' || st.ka?.state === 'due' || st.ka?.state === 'probing'));
     triggerBtn.style.color = color;
     triggerBtn.setAttribute('aria-label', labelText);
     triggerBtn.setAttribute('data-cache-status', st.status);
     triggerBtn.classList.toggle('is-icon-only', Boolean(settings.iconOnly));
+    triggerBtn.classList.toggle('is-probing', Boolean(st.isProbing));
 
-    iconWrap.replaceChildren(makeSvgIcon(st.status, st.progress));
+    iconWrap.replaceChildren(makeSvgIcon(st.status, st.progress, kaArmed));
     labelSpan.textContent = settings.iconOnly ? '' : labelText;
     labelSpan.style.display = settings.iconOnly ? 'none' : '';
 
-    if (st.status === 'valid' || st.status === 'expiring') startTick();
+    if (st.status === 'valid' || st.status === 'expiring' || st.status === 'probing') startTick();
     else stopTick();
   }
 
@@ -953,6 +1210,7 @@
       const pathChanged = location.pathname !== lastPath;
       if (pathChanged) {
         lastPath = location.pathname;
+        manualFeedback = '';
         closePopover();
         void fetchCurrentState(true);
       }
@@ -984,6 +1242,8 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResizeOrScroll);
       window.removeEventListener('scroll', onResizeOrScroll, true);
+      activeProbes.clear();
+      maskTransientKeepAliveSteps();
       unmountTrigger();
       document.getElementById(STYLE_ID)?.remove();
       for (const { timer } of pendingReqs.values()) clearTimeout(timer);
@@ -991,6 +1251,7 @@
       delete globalThis.__agyCacheTool;
       delete globalThis.__agyCacheToolReceive;
       delete globalThis.__agyCacheToolSync;
+      delete globalThis.__agyCacheToolProbeState;
     }
   };
 })();

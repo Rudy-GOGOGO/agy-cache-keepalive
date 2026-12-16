@@ -1,17 +1,21 @@
 import { createSettingsStore } from './settings.mjs';
 import { createSessionCacheReader } from './session-cache.mjs';
+import { createKeepAliveEngine } from './keepalive.mjs';
 import { startCdpHost } from './cdp-host.mjs';
 import { startWebUi } from './web-ui.mjs';
 
-const version = process.env.AGY_CACHE_TOOL_VERSION || '1.0.0';
+const version = process.env.AGY_CACHE_TOOL_VERSION || '2.0.0';
+const log = msg => console.log(`[${new Date().toISOString()}] [cache-tool] ${msg}`);
 const settingsStore = createSettingsStore();
 const sessionReader = createSessionCacheReader();
+const keepaliveEngine = createKeepAliveEngine({ onLog: log });
 
 const cdpHost = startCdpHost({
   version,
   settingsStore,
   sessionReader,
-  onStatus: msg => console.log(`[${new Date().toISOString()}] [cache-tool] ${msg}`)
+  keepaliveEngine,
+  onStatus: log
 });
 
 const closeWebUi = await startWebUi({
@@ -19,7 +23,8 @@ const closeWebUi = await startWebUi({
   getPayload: () => ({
     version,
     settings: settingsStore.get(),
-    health: cdpHost.health()
+    health: cdpHost.health(),
+    keepaliveSummary: keepaliveEngine.getSummary()
   }),
   onSetSettings: async patch => {
     const next = settingsStore.set(patch);
@@ -30,6 +35,11 @@ const closeWebUi = await startWebUi({
     const next = settingsStore.reset();
     await cdpHost.broadcastSettings(next);
     return next;
+  },
+  onResetBreaker: async modelKey => {
+    keepaliveEngine.resetBreaker(modelKey || '');
+    cdpHost.broadcastRefresh();
+    return keepaliveEngine.getSummary();
   }
 }).catch(() => async () => {});
 

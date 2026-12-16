@@ -42,7 +42,7 @@ function renderHtml(version) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Cache Timer</title>
+  <title>Cache Keep-Alive &amp; Timer</title>
   <script src="/preload.js"></script>
   <style>
     :root {
@@ -76,10 +76,11 @@ function renderHtml(version) {
       color: var(--fg);
       line-height: 1.5;
     }
-    .wrap { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .wrap { max-width: 540px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
     .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .head h1 { margin: 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
     .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.14); color: var(--success); }
+    .section-title { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -121,6 +122,17 @@ function renderHtml(version) {
       font-size: 12.5px;
       font-weight: 500;
     }
+    .model-item {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
     .btn {
       padding: 6px 11px;
       border-radius: 7px;
@@ -137,34 +149,100 @@ function renderHtml(version) {
 <body>
   <div class="wrap">
     <div class="head">
-      <h1>缓存倒计时工具 <span class="badge">v${version}</span></h1>
+      <h1>缓存保活与倒计时 <span class="badge">v${version}</span></h1>
       <button id="resetBtn" class="btn" type="button">恢复默认</button>
     </div>
 
     <div class="card">
+      <div class="section-title">核心：主动缓存保活（静默探针 + conversationOnly 回滚）</div>
       <label class="row">
         <span class="meta">
-          <span class="title">激活底栏缓存倒计时</span>
+          <span class="title">启用主动保活</span>
+          <span class="desc">定时在空闲会话执行极简续期并立即静默回滚，零聊天污染、绝不修改工作区文件。</span>
+        </span>
+        <input id="f-keepaliveEnabled" type="checkbox" />
+      </label>
+      <div class="divider"></div>
+      <label class="row">
+        <span class="meta">
+          <span class="title">自适应策略（AIMD 动态跟调）</span>
+          <span class="desc">自动从真实缓存命中学习各模型当前 TTL；连续 2 次过期自动缩短周期，单次副本漂移防误判。</span>
+        </span>
+        <input id="f-keepaliveAdaptive" type="checkbox" />
+      </label>
+      <div class="divider"></div>
+      <label class="row">
+        <span class="meta">
+          <span class="title">保活间隔（基准 / 手动）</span>
+          <span class="desc">默认 4 分钟（自适应模式下作为初始起点动态调节）。</span>
+        </span>
+        <select id="f-keepaliveIntervalSec">
+          <option value="120">2 分钟</option>
+          <option value="180">3 分钟</option>
+          <option value="240">4 分钟（推荐）</option>
+          <option value="300">5 分钟</option>
+          <option value="360">6 分钟</option>
+          <option value="480">8 分钟</option>
+        </select>
+      </label>
+      <div class="divider"></div>
+      <label class="row">
+        <span class="meta">
+          <span class="title">最小上下文门槛</span>
+          <span class="desc">仅对达到该上下文体量的会话保活，小对话不浪费配额。</span>
+        </span>
+        <select id="f-keepaliveMinContextTokens">
+          <option value="16000">16K tokens</option>
+          <option value="32000">32K tokens（推荐）</option>
+          <option value="50000">50K tokens</option>
+          <option value="80000">80K tokens</option>
+          <option value="100000">100K tokens</option>
+        </select>
+      </label>
+      <div class="divider"></div>
+      <label class="row">
+        <span class="meta">
+          <span class="title">最大空闲保活时长</span>
+          <span class="desc">离开会话超过该时长未发新消息时自动休眠，避免挂机空烧配额。</span>
+        </span>
+        <select id="f-keepaliveMaxIdleMin">
+          <option value="10">10 分钟</option>
+          <option value="20">20 分钟</option>
+          <option value="25">25 分钟（推荐）</option>
+          <option value="45">45 分钟</option>
+          <option value="60">60 分钟</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="section-title">自适应学习状态（按模型分桶）</span>
+        <button id="refreshTelemetryBtn" class="btn" type="button">刷新</button>
+      </div>
+      <div id="telemetryList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">底栏倒计时与显示偏好</div>
+      <label class="row">
+        <span class="meta">
+          <span class="title">激活底栏缓存胶囊</span>
           <span class="desc">独立伴生插件，完全脱离 Agy Powertools 更新周期，升级互不影响。</span>
         </span>
         <input id="f-enabled" type="checkbox" />
       </label>
-    </div>
-
-    <div class="card" id="previewCard">
-      <div class="title" style="font-size:12px;color:var(--muted)">底栏胶囊实时预览</div>
       <div class="preview-row" id="previewRow"></div>
-    </div>
-
-    <div class="card" id="optionsCard">
+      <div class="divider"></div>
       <label class="row">
         <span class="meta">
-          <span class="title">缓存有效窗口</span>
-          <span class="desc">本地估算前缀缓存保鲜期的时长，默认 5 分钟。</span>
+          <span class="title">默认估算窗口（非自适应时使用）</span>
+          <span class="desc">实测 Antigravity 通道窗口约 8–11 分钟，默认 8 分钟。</span>
         </span>
         <select id="f-ttlSec">
           <option value="180">3 分钟</option>
-          <option value="300">5 分钟（默认）</option>
+          <option value="300">5 分钟</option>
+          <option value="480">8 分钟（推荐）</option>
           <option value="600">10 分钟</option>
           <option value="900">15 分钟</option>
           <option value="3600">1 小时</option>
@@ -174,13 +252,13 @@ function renderHtml(version) {
       <label class="row">
         <span class="meta">
           <span class="title">临近过期预警</span>
-          <span class="desc">到期前变琥珀色倒计时；设为关闭则有效期内全程绿色直至过期。</span>
+          <span class="desc">到期前变琥珀色；关闭则有效期内全程绿色直至过期。</span>
         </span>
         <select id="f-warnSec">
           <option value="0">关闭（全程绿色）</option>
           <option value="30">30 秒</option>
-          <option value="45">45 秒（默认）</option>
-          <option value="60">60 秒</option>
+          <option value="45">45 秒</option>
+          <option value="60">60 秒（默认）</option>
           <option value="90">90 秒</option>
           <option value="120">2 分钟</option>
         </select>
@@ -201,7 +279,7 @@ function renderHtml(version) {
       <label class="row">
         <span class="meta">
           <span class="title">浮窗触发方式</span>
-          <span class="desc">控制鼠标悬停即显，还是点击展开决策卡片。</span>
+          <span class="desc">控制鼠标悬停即显，还是点击展开决策与保活卡片。</span>
         </span>
         <select id="f-popoverTrigger">
           <option value="hover">悬停展开</option>
@@ -210,26 +288,15 @@ function renderHtml(version) {
       </label>
       <div class="divider"></div>
       <label class="row">
-        <span class="meta">
-          <span class="title">未建立缓存时隐藏</span>
-          <span class="desc">新会话尚未发出请求时不占底栏空间。</span>
-        </span>
+        <span class="meta"><span class="title">未建立缓存时隐藏</span></span>
         <input id="f-hideWhenCold" type="checkbox" />
       </label>
-      <div class="divider"></div>
       <label class="row">
-        <span class="meta">
-          <span class="title">仅显示图标</span>
-          <span class="desc">隐藏内联文字，仅保留带进度圆弧的闪电图标。</span>
-        </span>
+        <span class="meta"><span class="title">仅显示图标</span></span>
         <input id="f-iconOnly" type="checkbox" />
       </label>
-      <div class="divider"></div>
       <label class="row">
-        <span class="meta">
-          <span class="title">静谧灰配色</span>
-          <span class="desc">使用中性灰色图标文字替代语义红黄绿配色。</span>
-        </span>
+        <span class="meta"><span class="title">静谧灰配色</span></span>
         <input id="f-mutedColor" type="checkbox" />
       </label>
     </div>
@@ -254,172 +321,214 @@ function renderHtml(version) {
       function renderPreview(s) {
         const row = document.getElementById('previewRow');
         row.replaceChildren();
-        const muted = s.mutedColor;
-        const iconOnly = s.iconOnly;
-        const sampleOk = fmt(Math.max(15, Math.round(s.ttlSec * 0.82)));
-        const sampleWarn = fmt(Math.max(5, Math.min(s.warnSec || 30, s.ttlSec - 10)));
-        const okLbl = s.labelMode === 'status' ? '缓存有效' : s.labelMode === 'both' ? '有效 ' + sampleOk : sampleOk;
-        const warnLbl = s.labelMode === 'status' ? '即将过期' : s.labelMode === 'both' ? '将过期 ' + sampleWarn : sampleWarn;
         const items = [
-          { color: 'var(--success)', label: okLbl, sub: '有效期内' },
-          ...(s.warnSec > 0 ? [{ color: 'var(--warning)', label: warnLbl, sub: '预警期' }] : []),
-          { color: 'var(--error)', label: '过期', sub: '超期冷读' }
+          { label: s.labelMode === 'status' ? '缓存有效' : s.labelMode === 'both' ? '有效 ' + fmt(Math.max(10, s.ttlSec - 45)) : fmt(Math.max(10, s.ttlSec - 45)), color: s.mutedColor ? 'var(--muted)' : 'var(--success)' },
+          ...(s.warnSec > 0 ? [{ label: s.labelMode === 'status' ? '即将过期' : s.labelMode === 'both' ? '将过期 ' + fmt(Math.max(5, Math.min(s.warnSec, s.ttlSec - 1))) : fmt(Math.max(5, Math.min(s.warnSec, s.ttlSec - 1))), color: s.mutedColor ? 'var(--muted)' : 'var(--warning)' }] : []),
+          { label: '过期', color: s.mutedColor ? 'var(--muted)' : 'var(--error)' }
         ];
         for (const it of items) {
-          const el = document.createElement('span');
-          el.className = 'pill';
-          el.style.color = muted ? 'var(--muted)' : it.color;
-          const dot = document.createElement('span');
-          dot.textContent = '⚡';
-          el.appendChild(dot);
-          if (!iconOnly) {
-            const tx = document.createElement('span');
-            tx.textContent = it.label;
-            el.appendChild(tx);
-          }
-          const sub = document.createElement('span');
-          sub.style.fontSize = '11px';
-          sub.style.color = 'var(--muted)';
-          sub.textContent = '(' + it.sub + ')';
-          el.appendChild(sub);
-          row.appendChild(el);
+          const pill = document.createElement('span');
+          pill.className = 'pill';
+          pill.style.color = it.color;
+          pill.textContent = s.iconOnly ? '⚡' : ('⚡ ' + it.label);
+          row.appendChild(pill);
         }
       }
 
-      function apply(data) {
-        state = data.settings;
-        document.getElementById('f-enabled').checked = Boolean(state.enabled);
-        document.getElementById('f-ttlSec').value = String(state.ttlSec);
-        document.getElementById('f-warnSec').value = String(state.warnSec);
-        document.getElementById('f-labelMode').value = state.labelMode;
-        document.getElementById('f-popoverTrigger').value = state.popoverTrigger;
-        document.getElementById('f-hideWhenCold').checked = Boolean(state.hideWhenCold);
-        document.getElementById('f-iconOnly').checked = Boolean(state.iconOnly);
-        document.getElementById('f-mutedColor').checked = Boolean(state.mutedColor);
-        document.getElementById('optionsCard').style.opacity = state.enabled ? '1' : '0.45';
-        document.getElementById('previewCard').style.opacity = state.enabled ? '1' : '0.45';
-        renderPreview(state);
+      function renderTelemetry(summary) {
+        const list = document.getElementById('telemetryList');
+        list.replaceChildren();
+        const models = summary && Array.isArray(summary.models) ? summary.models : [];
+        if (!models.length) {
+          const empty = document.createElement('div');
+          empty.className = 'desc';
+          empty.textContent = '尚无已观测模型样本；在 Antigravity 中进行对话或触发保活后将自动学习各模型的真实 TTL 与命中率。';
+          list.appendChild(empty);
+          return;
+        }
+        for (const m of models) {
+          const box = document.createElement('div');
+          box.className = 'model-item';
+          const top = document.createElement('div');
+          top.className = 'row';
+          const name = document.createElement('strong');
+          name.textContent = m.modelName || m.modelKey;
+          const rate = document.createElement('span');
+          rate.style.color = m.breakerActive ? 'var(--error)' : 'var(--success)';
+          rate.textContent = m.breakerActive ? '已熔断保护' : (m.recentHitRatePct != null ? ('近20次命中 ' + m.recentHitRatePct + '%') : '学习中');
+          top.append(name, rate);
+
+          const sub = document.createElement('div');
+          sub.className = 'desc';
+          sub.textContent = '估算 TTL: ' + fmt(m.estimatedTtlSec)
+            + ' · 当前保活周期: ' + fmt(m.currentIntervalSec)
+            + ' · 累计保活: ' + m.totalProbes + ' 次（总输出 ' + m.totalProbeOutputTokens + ' tok）';
+          box.append(top, sub);
+
+          if (m.breakerActive) {
+            const errRow = document.createElement('div');
+            errRow.className = 'row';
+            const reason = document.createElement('span');
+            reason.style.color = 'var(--error)';
+            reason.style.fontSize = '11px';
+            reason.textContent = m.breakerReason || '连续未命中触发熔断';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn';
+            btn.textContent = '重置熔断';
+            btn.addEventListener('click', () => resetBreaker(m.modelKey));
+            errRow.append(reason, btn);
+            box.appendChild(errRow);
+          }
+          list.appendChild(box);
+        }
+      }
+
+      function applyState(data) {
+        state = data;
+        const s = data.settings;
+        for (const k of ['enabled', 'keepaliveEnabled', 'keepaliveAdaptive', 'hideWhenCold', 'iconOnly', 'mutedColor']) {
+          const el = document.getElementById('f-' + k);
+          if (el) el.checked = Boolean(s[k]);
+        }
+        for (const k of ['keepaliveIntervalSec', 'keepaliveMinContextTokens', 'keepaliveMaxIdleMin', 'ttlSec', 'warnSec', 'labelMode', 'popoverTrigger']) {
+          const el = document.getElementById('f-' + k);
+          if (el) el.value = String(s[k]);
+        }
+        renderPreview(s);
+        renderTelemetry(data.keepaliveSummary);
         const h = data.health || {};
         document.getElementById('statusText').textContent = h.connectedWindows > 0
-          ? '已挂载 ' + h.connectedWindows + ' 个 Antigravity 窗口 (CDP :' + h.cdpPort + ')'
-          : (h.error ? '等待窗口连接：' + h.error : '等待 Antigravity 调试端口…');
+          ? ('已连接 ' + h.connectedWindows + ' 个 Antigravity 窗口（CDP :' + h.cdpPort + '）')
+          : ('未检测到运行中的窗口' + (h.error ? '：' + h.error : ''));
       }
 
       async function load() {
-        try {
-          const res = await fetch('/api/status' + (token ? '?token=' + encodeURIComponent(token) : ''));
-          if (res.ok) apply(await res.json());
-        } catch {}
+        const res = await fetch('/api/state', { headers });
+        if (!res.ok) return;
+        applyState(await res.json());
       }
 
-      async function save(patch) {
+      async function patch(body) {
         const hint = document.getElementById('saveHint');
         hint.textContent = '保存中…';
-        try {
-          const res = await fetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) });
-          if (res.ok) {
-            apply(await res.json());
-            hint.textContent = '已即时生效';
-            setTimeout(() => { if (hint.textContent === '已即时生效') hint.textContent = ''; }, 1500);
-          } else {
-            hint.textContent = '保存失败';
-          }
-        } catch {
+        const res = await fetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(body) });
+        if (res.ok) {
+          applyState(await res.json());
+          hint.textContent = '已即时生效';
+          setTimeout(() => { if (hint.textContent === '已即时生效') hint.textContent = ''; }, 1500);
+        } else {
           hint.textContent = '保存失败';
         }
       }
 
-      document.getElementById('f-enabled').addEventListener('change', e => save({ enabled: e.target.checked }));
-      document.getElementById('f-ttlSec').addEventListener('change', e => save({ ttlSec: Number(e.target.value) }));
-      document.getElementById('f-warnSec').addEventListener('change', e => save({ warnSec: Number(e.target.value) }));
-      document.getElementById('f-labelMode').addEventListener('change', e => save({ labelMode: e.target.value }));
-      document.getElementById('f-popoverTrigger').addEventListener('change', e => save({ popoverTrigger: e.target.value }));
-      document.getElementById('f-hideWhenCold').addEventListener('change', e => save({ hideWhenCold: e.target.checked }));
-      document.getElementById('f-iconOnly').addEventListener('change', e => save({ iconOnly: e.target.checked }));
-      document.getElementById('f-mutedColor').addEventListener('change', e => save({ mutedColor: e.target.checked }));
+      async function resetBreaker(modelKey) {
+        const res = await fetch('/api/keepalive/reset-breaker', { method: 'POST', headers, body: JSON.stringify({ modelKey }) });
+        if (res.ok) applyState(await res.json());
+      }
+
+      for (const k of ['enabled', 'keepaliveEnabled', 'keepaliveAdaptive', 'hideWhenCold', 'iconOnly', 'mutedColor']) {
+        document.getElementById('f-' + k).addEventListener('change', e => patch({ [k]: e.target.checked }));
+      }
+      for (const k of ['keepaliveIntervalSec', 'keepaliveMinContextTokens', 'keepaliveMaxIdleMin', 'ttlSec', 'warnSec']) {
+        document.getElementById('f-' + k).addEventListener('change', e => patch({ [k]: Number(e.target.value) }));
+      }
+      for (const k of ['labelMode', 'popoverTrigger']) {
+        document.getElementById('f-' + k).addEventListener('change', e => patch({ [k]: e.target.value }));
+      }
       document.getElementById('resetBtn').addEventListener('click', async () => {
         const res = await fetch('/api/reset', { method: 'POST', headers, body: '{}' });
-        if (res.ok) apply(await res.json());
+        if (res.ok) applyState(await res.json());
       });
+      document.getElementById('refreshTelemetryBtn').addEventListener('click', () => { void load(); });
 
-      void load();
-      setInterval(() => { if (!document.hidden) void load(); }, 4000);
+      load();
+      setInterval(load, 6000);
     })();
   </script>
 </body>
 </html>`;
 }
 
-export function startWebUi({
-  port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0),
-  token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
-  version = '1.0.0',
-  getPayload,
-  onSetSettings,
-  onResetSettings
-} = {}) {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return Promise.resolve(async () => {});
-  }
+export function startWebUi({ version = '2.0.0', getPayload, onSetSettings, onResetSettings, onResetBreaker } = {}) {
+  const token = String(process.env.SIDECAR_TOKEN || '');
+  const port = Number(process.env.SIDECAR_PORT || 0);
   const preloadJs = findPreloadJs();
-  const cleanToken = String(token || '').trim();
-  const authorized = (req, url) => {
-    if (!cleanToken) return true;
-    const raw = req.headers['x-sidecar-token'];
-    const provided = String((Array.isArray(raw) ? raw[0] : raw) || url.searchParams.get('token') || '');
-    const a = Buffer.from(provided, 'utf8');
-    const b = Buffer.from(cleanToken, 'utf8');
+
+  const isAuthorized = req => {
+    if (!token) return true;
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const candidate = String(req.headers['x-sidecar-token'] || url.searchParams.get('token') || '');
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(token);
     return a.length === b.length && timingSafeEqual(a, b);
   };
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-    if (req.method === 'GET' && url.pathname === '/preload.js') {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version }));
+      return;
+    }
+    if (url.pathname === '/preload.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end(preloadJs);
       return;
     }
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    if (!isAuthorized(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(renderHtml(version));
       return;
     }
-    if (!authorized(req, url)) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'unauthorized' }));
-      return;
-    }
-    if (req.method === 'GET' && url.pathname === '/api/status') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(getPayload()));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       try {
-        const patch = await readJsonBody(req);
-        await onSetSettings(patch);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        const body = await readJsonBody(req);
+        await onSetSettings(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(getPayload()));
       } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: err?.message || 'Invalid settings' }));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Bad request' }));
       }
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/reset') {
       await onResetSettings();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(getPayload()));
       return;
     }
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
+    if (req.method === 'POST' && url.pathname === '/api/keepalive/reset-breaker') {
+      try {
+        const body = await readJsonBody(req);
+        await onResetBreaker?.(body?.modelKey || '');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(getPayload()));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Bad request' }));
+      }
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
   });
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    server.on('error', reject);
     server.listen(port, '127.0.0.1', () => {
-      resolve(() => new Promise(done => server.close(() => done())));
+      resolve(() => new Promise(r => server.close(() => r())));
     });
   });
 }

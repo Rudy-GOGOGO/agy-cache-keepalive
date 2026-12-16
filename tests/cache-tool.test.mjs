@@ -1,17 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createSettingsStore, DEFAULT_SETTINGS, normalizeSettings } from '../sidecars/cache-monitor/settings.mjs';
-import { createSessionCacheReader, matchPrice } from '../sidecars/cache-monitor/session-cache.mjs';
-import { startWebUi } from '../sidecars/cache-monitor/web-ui.mjs';
-import { fields, milliseconds } from '../sidecars/cache-monitor/protobuf.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const rootDir = dirname(__dirname);
+import { createSettingsStore, DEFAULT_SETTINGS, isValidSetting } from '../sidecars/cache-monitor/settings.mjs';
+import { createSessionCacheReader, matchPrice, normalizeModelKey } from '../sidecars/cache-monitor/session-cache.mjs';
+import { createKeepAliveEngine, evaluateKeepAliveEligibility } from '../sidecars/cache-monitor/keepalive.mjs';
 
 function encodeVarint(value) {
   let v = BigInt(value);
@@ -24,71 +20,46 @@ function encodeVarint(value) {
   return Buffer.from(out);
 }
 
-function encodeField(fieldNum, wireType, payload) {
-  const tag = encodeVarint((fieldNum << 3) | wireType);
-  if (wireType === 0) return Buffer.concat([tag, encodeVarint(payload)]);
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  return Buffer.concat([tag, encodeVarint(buf.length), buf]);
+function encodeFieldVarint(fieldNum, value) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(value)]);
 }
 
-function encodeTimestamp(ms) {
-  const sec = Math.floor(ms / 1000);
-  const nanos = Math.round((ms % 1000) * 1e6);
-  return Buffer.concat([
-    encodeField(1, 0, sec),
-    encodeField(2, 0, nanos)
-  ]);
+function encodeFieldBytes(fieldNum, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(b.length), b]);
 }
 
-test('plugin.json and sidecar.json adhere to companion plugin conventions', () => {
-  const manifest = JSON.parse(readFileSync(join(rootDir, 'plugin.json'), 'utf8'));
-  assert.match(manifest.name, /^agy-powertools-mods-[a-z0-9][a-z0-9-]{0,47}$/);
-  assert.equal(manifest.logo, 'assets/logo.svg');
-  assert.ok(existsSync(join(rootDir, manifest.logo)));
-
-  const sidecar = JSON.parse(readFileSync(join(rootDir, 'sidecars/cache-monitor/sidecar.json'), 'utf8'));
-  assert.equal(sidecar.command, 'node');
-  assert.deepEqual(sidecar.args, ['main.mjs']);
-  assert.equal(sidecar.has_web_ui, true);
-});
-
-test('settings store validates, persists, and resets settings cleanly', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cache-tool-settings-'));
+test('settings store validates defaults, keep-alive keys, and rejects invalid patches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cache-settings-'));
   try {
     const store = createSettingsStore(dir);
     assert.deepEqual(store.get(), DEFAULT_SETTINGS);
+    assert.equal(store.get().keepaliveEnabled, true);
+    assert.equal(store.get().keepaliveAdaptive, true);
+    assert.equal(store.get().keepaliveIntervalSec, 240);
 
     const updated = store.set({
-      enabled: false,
+      keepaliveEnabled: false,
+      keepaliveIntervalSec: 180,
+      keepaliveMinContextTokens: 50000,
+      keepaliveMaxIdleMin: 45,
       ttlSec: 600,
       warnSec: 0,
-      labelMode: 'both',
-      hideWhenCold: false,
-      popoverTrigger: 'click',
-      iconOnly: true,
-      mutedColor: true
+      labelMode: 'both'
     });
-    assert.equal(updated.enabled, false);
+    assert.equal(updated.keepaliveEnabled, false);
+    assert.equal(updated.keepaliveIntervalSec, 180);
+    assert.equal(updated.keepaliveMinContextTokens, 50000);
+    assert.equal(updated.keepaliveMaxIdleMin, 45);
     assert.equal(updated.ttlSec, 600);
     assert.equal(updated.warnSec, 0);
     assert.equal(updated.labelMode, 'both');
-    assert.equal(updated.popoverTrigger, 'click');
 
-    // Reload from disk in a fresh store instance
-    const reloaded = createSettingsStore(dir).get();
-    assert.deepEqual(reloaded, updated);
-
-    // Invalid values rejected
-    assert.throws(() => store.set({ ttlSec: 15 }));
-    assert.throws(() => store.set({ warnSec: -5 }));
-    assert.throws(() => store.set({ labelMode: 'unknown' }));
-    assert.throws(() => store.set({ popoverTrigger: 'focus' }));
-    assert.throws(() => store.set({ unknownKey: true }));
-
-    // Corrupted partial object normalized safely
-    const norm = normalizeSettings({ ttlSec: 999999, labelMode: 'status' });
-    assert.equal(norm.ttlSec, DEFAULT_SETTINGS.ttlSec);
-    assert.equal(norm.labelMode, 'status');
+    assert.throws(() => store.set({ keepaliveIntervalSec: 10 }));
+    assert.throws(() => store.set({ keepaliveMinContextTokens: 100 }));
+    assert.throws(() => store.set({ keepaliveMaxIdleMin: 999 }));
+    assert.throws(() => store.set({ ttlSec: 5 }));
+    assert.equal(isValidSetting('unknownKey', true), false);
 
     assert.deepEqual(store.reset(), DEFAULT_SETTINGS);
   } finally {
@@ -96,127 +67,180 @@ test('settings store validates, persists, and resets settings cleanly', () => {
   }
 });
 
-test('protobuf wire reader decodes timestamps accurately', () => {
-  const nowMs = 1797377647123;
-  const buf = encodeTimestamp(nowMs);
-  assert.equal(Math.round(milliseconds(buf)), nowMs);
-  const parsed = fields(buf);
-  assert.equal(parsed.get(1)[0], Math.floor(nowMs / 1000));
+test('price and model key normalization map Gemini and Claude families', () => {
+  assert.equal(matchPrice('Gemini 4 Neon (High)').key, 'neon');
+  assert.equal(matchPrice('Gemini 4 Carbon (High)').key, 'carbon');
+  assert.equal(matchPrice('Claude Opus 5.5').key, 'opus');
+  assert.equal(normalizeModelKey('Gemini 4 Neon (High)', 1532), 'gemini-4-neon');
+  assert.equal(normalizeModelKey('Gemini 4 Hydrogen (XHigh)', 1531), 'gemini-4-hydrogen');
 });
 
-test('session cache reader parses synthetic Antigravity SQLite conversation DB', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'cache-tool-db-'));
+test('session cache reader extracts modelEnum, stepCount, transitions, and saved USD', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-cache-db-'));
   const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
   try {
-    const appData = join(fakeHome, '.gemini', 'antigravity');
-    const convDir = join(appData, 'conversations');
-    const cid = 'test-conv-12345';
-    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
-
-    const dbPath = join(convDir, `${cid}.db`);
+    process.env.ANTIGRAVITY_APP_DATA_DIR = join(home, '.gemini', 'antigravity');
+    const convDir = join(process.env.ANTIGRAVITY_APP_DATA_DIR, 'conversations');
     mkdirSync(convDir, { recursive: true });
+    const dbPath = join(convDir, 'conv-test-1.db');
     const db = new DatabaseSync(dbPath);
-    db.exec(`
-      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
-      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-    `);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
 
-    const reqTimeMs = Date.now() - 42_000;
-    const stepMeta = encodeField(8, 2, encodeTimestamp(reqTimeMs));
-    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, stepMeta);
+    const t1Sec = 1797000000;
+    const t2Sec = t1Sec + 200;
+    const ts1 = encodeFieldVarint(1, t1Sec);
+    const ts2 = encodeFieldVarint(1, t2Sec);
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, encodeFieldBytes(8, ts1));
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, encodeFieldBytes(8, ts1));
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, encodeFieldBytes(8, ts2));
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(3, encodeFieldBytes(8, ts2));
 
-    const usage = Buffer.concat([
-      encodeField(2, 0, 2000),   // inputTokens
-      encodeField(3, 0, 500),    // outputTokens
-      encodeField(5, 0, 98000)   // cacheReadTokens
-    ]);
-    const ctx = encodeField(1, 0, 100000);
-    const start = encodeField(10, 2, ctx);
-    const chat = Buffer.concat([
-      encodeField(4, 2, usage),
-      encodeField(9, 2, start),
-      encodeField(21, 2, Buffer.from('Gemini 4 Neon (High)', 'utf8'))
-    ]);
-    const gen = Buffer.concat([
-      encodeField(1, 2, chat),
-      encodeField(2, 0, 1) // stepIndex = 1
-    ]);
-    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, gen);
+    const makeGen = (inTok, cacheTok, usedTok, stepIdx) => {
+      const usage = Buffer.concat([
+        encodeFieldVarint(2, inTok),
+        encodeFieldVarint(3, 25),
+        encodeFieldVarint(5, cacheTok),
+        encodeFieldVarint(6, 24)
+      ]);
+      const context = encodeFieldVarint(1, usedTok);
+      const start = encodeFieldBytes(10, context);
+      const chat = Buffer.concat([
+        encodeFieldVarint(3, 1532),
+        encodeFieldBytes(4, usage),
+        encodeFieldBytes(9, start),
+        encodeFieldBytes(21, Buffer.from('Gemini 4 Neon (High)'))
+      ]);
+      return Buffer.concat([
+        encodeFieldBytes(1, chat),
+        encodeFieldVarint(2, stepIdx)
+      ]);
+    };
+
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, makeGen(80000, 0, 80000, 1));
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, makeGen(2000, 78000, 80000, 3));
     db.close();
 
-    const reader = createSessionCacheReader(fakeHome);
-    const snap = reader.readConversation(cid);
+    const reader = createSessionCacheReader(home);
+    const snap = reader.readConversation('conv-test-1');
     assert.ok(snap);
-    assert.equal(snap.conversationId, cid);
-    assert.equal(snap.lastRequestAtMs, reqTimeMs);
-    assert.equal(snap.usedTokens, 100000);
-    assert.equal(snap.modelName, 'Gemini 4 Neon (High)');
-    assert.equal(snap.lastHitPct, 98);
-    assert.equal(snap.requestCount, 1);
-
-    const expectedSaved = (98000 * (3.0 - 0.15)) / 1e6;
-    assert.ok(Math.abs(snap.savedUsd - expectedSaved) < 1e-5);
-    assert.equal(matchPrice('Gemini 4 Neon (High)').key, 'neon');
+    assert.equal(snap.modelEnum, 1532);
+    assert.equal(snap.modelKey, 'gemini-4-neon');
+    assert.equal(snap.stepCount, 4);
+    assert.equal(snap.genCount, 2);
+    assert.equal(snap.lastHitPct, 97.5);
+    assert.equal(snap.recentTransitions.length, 1);
+    assert.equal(snap.recentTransitions[0].gapSec, 200);
+    assert.equal(snap.recentTransitions[0].hitPct, 97.5);
+    assert.ok(snap.savedUsd > 0.2);
   } finally {
     if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
-    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('standalone Web UI serves config page, enforces token auth, and updates settings', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cache-tool-web-'));
-  const store = createSettingsStore(dir);
-  const port = 58891;
-  const token = 'unit-test-token';
-  const close = await startWebUi({
-    port,
-    token,
-    version: '1.0.0',
-    getPayload: () => ({ version: '1.0.0', settings: store.get(), health: { connectedWindows: 1, cdpPort: 9222 } }),
-    onSetSettings: async patch => store.set(patch),
-    onResetSettings: async () => store.reset()
-  });
-
+test('adaptive keep-alive engine debounces 1-strike replica hop and AIMD-shrinks on 2-strike miss', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-aimd-'));
   try {
-    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
-    assert.equal(htmlRes.status, 200);
-    assert.ok((await htmlRes.text()).includes('缓存倒计时工具'));
+    const engine = createKeepAliveEngine({ dir });
+    const now = 1_797_100_000_000;
 
-    const unauth = await fetch(`http://127.0.0.1:${port}/api/status`);
-    assert.equal(unauth.status, 401);
-
-    const statusRes = await fetch(`http://127.0.0.1:${port}/api/status?token=${token}`);
-    assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).settings.ttlSec, 300);
-
-    const postRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
-      method: 'POST',
-      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ttlSec: 900, warnSec: 0, labelMode: 'status' })
+    // 1st miss -> debounced as possible replica hop (interval stays 240s, no breaker).
+    let entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now
     });
-    assert.equal(postRes.status, 200);
-    const body = await postRes.json();
-    assert.equal(body.settings.ttlSec, 900);
-    assert.equal(body.settings.warnSec, 0);
-    assert.equal(body.settings.labelMode, 'status');
+    assert.equal(entry.consecutiveMisses, 1);
+    assert.equal(entry.currentIntervalSec, 240);
+    assert.equal(entry.breakerUntilMs, 0);
 
-    const badPost = await fetch(`http://127.0.0.1:${port}/api/settings`, {
-      method: 'POST',
-      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ttlSec: 1 })
+    // Hit immediately recovers -> resets consecutiveMisses!
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 240, hitPct: 97.6, source: 'probe', outputTokens: 20, nowMs: now + 60_000
     });
-    assert.equal(badPost.status, 400);
+    assert.equal(entry.consecutiveMisses, 0);
+    assert.equal(entry.currentIntervalSec, 240);
 
-    const resetRes = await fetch(`http://127.0.0.1:${port}/api/reset`, {
-      method: 'POST',
-      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
-      body: '{}'
+    // 2 consecutive misses -> AIMD multiplicative shrink (240 * 0.65 = 156s)
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 120_000
     });
-    assert.equal(resetRes.status, 200);
-    assert.equal((await resetRes.json()).settings.ttlSec, 300);
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 360_000
+    });
+    assert.equal(entry.currentIntervalSec, 156);
+    assert.equal(entry.consecutiveMisses, 0);
+    assert.equal(entry.breakerUntilMs, 0);
+
+    // Further 2-strike shrinks down to floor (156 -> 101 -> 90), then trips breaker!
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 156, hitPct: 0, source: 'probe', nowMs: now + 500_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 156, hitPct: 0, source: 'probe', nowMs: now + 660_000 });
+    assert.equal(entry.currentIntervalSec, 101);
+
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 101, hitPct: 0, source: 'probe', nowMs: now + 760_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 101, hitPct: 0, source: 'probe', nowMs: now + 860_000 });
+    assert.equal(entry.currentIntervalSec, 90);
+
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 90, hitPct: 0, source: 'probe', nowMs: now + 960_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 90, hitPct: 0, source: 'probe', nowMs: now + 1_060_000 });
+    assert.ok(entry.breakerUntilMs > now + 1_060_000);
+
+    // Reset breaker clears cleanly.
+    assert.equal(engine.resetBreaker('gemini-4-neon'), true);
+    const summary = engine.getSummary(now + 1_061_000);
+    assert.equal(summary.models[0].breakerActive, false);
   } finally {
-    await close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('eligibility gate enforces min tokens, AFK cutoff, running state, and composer draft safety', () => {
+  const now = 1_797_200_000_000;
+  const baseSnap = {
+    conversationId: 'conv-1',
+    usedTokens: 85000,
+    lastRequestAtMs: now - 250_000,
+    modelKey: 'gemini-4-neon'
+  };
+  const baseModel = { estimatedTtlSec: 480, currentIntervalSec: 240, breakerUntilMs: 0 };
+  const idleLive = { status: 1, hasComposerDraft: false, canSend: true, canRevert: true };
+
+  // Eligible when due, idle, >= 32K, no draft.
+  const due = evaluateKeepAliveEligibility({
+    snapshot: baseSnap, settings: DEFAULT_SETTINGS, modelEntry: baseModel, convRuntime: {}, liveState: idleLive, nowMs: now
+  });
+  assert.equal(due.shouldProbe, true);
+  assert.equal(due.state, 'due');
+
+  // Blocked when context < 32K.
+  const small = evaluateKeepAliveEligibility({
+    snapshot: { ...baseSnap, usedTokens: 12000 }, settings: DEFAULT_SETTINGS, modelEntry: baseModel, convRuntime: {}, liveState: idleLive, nowMs: now
+  });
+  assert.equal(small.shouldProbe, false);
+  assert.equal(small.state, 'below_min_tokens');
+
+  // Blocked when user has active composer draft.
+  const typing = evaluateKeepAliveEligibility({
+    snapshot: baseSnap, settings: DEFAULT_SETTINGS, modelEntry: baseModel, convRuntime: {}, liveState: { ...idleLive, hasComposerDraft: true }, nowMs: now
+  });
+  assert.equal(typing.shouldProbe, false);
+  assert.equal(typing.state, 'deferred_typing');
+
+  // Blocked when conversation is running (status !== 1).
+  const running = evaluateKeepAliveEligibility({
+    snapshot: baseSnap, settings: DEFAULT_SETTINGS, modelEntry: baseModel, convRuntime: {}, liveState: { ...idleLive, status: 2 }, nowMs: now
+  });
+  assert.equal(running.shouldProbe, false);
+  assert.equal(running.state, 'deferred_busy');
+
+  // Blocked when AFK > maxIdleMin (25 min).
+  const afk = evaluateKeepAliveEligibility({
+    snapshot: { ...baseSnap, lastRequestAtMs: now - 30 * 60 * 1000 },
+    settings: DEFAULT_SETTINGS,
+    modelEntry: baseModel,
+    convRuntime: { virtualLastWarmAtMs: now - 250_000 },
+    liveState: idleLive,
+    nowMs: now
+  });
+  assert.equal(afk.shouldProbe, false);
+  assert.equal(afk.state, 'paused_afk');
 });

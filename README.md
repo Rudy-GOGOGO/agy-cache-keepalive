@@ -1,76 +1,53 @@
-# Cache Timer (`agy-powertools-mods-cache-tool`)
+# Cache Keep-Alive & Timer (`agy-powertools-mods-cache-tool`)
 
-独立的 Antigravity 2.0 前缀缓存倒计时伴生插件（兼容 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) 伴生插件规范，完全解耦，升级互不影响）。
+Standalone **Antigravity 2.0** companion plugin providing an **active, adaptive prompt-cache keep-alive engine** plus a bottom-bar cache freshness countdown and warm-vs-cold cost estimator — 100% decoupled from `agy-powertools` updates.
 
-Standalone prompt cache countdown indicator and warm-vs-cold cost estimator for Antigravity 2.0, installed side-by-side with `agy-powertools` without modifying any `agy-powertools` or Antigravity files.
+> **Independent Community Mod**: Installed side-by-side at `~/.gemini/config/plugins/agy-powertools-mods-cache-tool/` without modifying a single file inside `agy-powertools/` or Antigravity's application bundle.
 
----
+## Why v2.0 Exists (Empirical Findings)
 
-## 主要特性 / Features
+Controlled prospective tests on Antigravity Desktop (`Gemini 4 Neon (High)`, ~90K–125K tokens) showed:
+1. **Side-channel probes fail to hit parent KV cache**:
+   - `/btw` (`trajectoryType: 22`) gets a new `sessionID` and divergent system prefix → **0% hit**.
+   - `forkConversation` gets a new `sessionID` and `Conversation ID` prefix → **0% hit**.
+2. **Silent Ping + `conversationOnly: true` Rollback hits ~97.7% with zero pollution**:
+   - Sending a minimal single-token turn on the active conversation using the exact parent `modelEnum` hits **97.6%–97.7%** cache (`~21` output tokens total), then immediately rolling back via `revertToIndex(..., { conversationOnly: true })` restores `steps` to the exact pre-probe count (**zero chat history pollution**, **zero workspace file changes**).
+3. **Upstream implicit caching TTL is dynamic**:
+   - Google's implicit caching is best-effort with no fixed SLA; our tests observed eviction around `8.3–10.3m` during peak hours and survival past `11.0m` during off-peak hours, plus ~`6.7%` single-request replica hopping.
 
-- **极简底栏倒计时胶囊**：
-  - 有效期内显示**绿色动态进度圆弧 + 绿色倒计时**（如 `4:18`）
-  - 临近过期预警期（默认最后 45 秒，可关闭为全程绿色）切换为**琥珀色倒计时**
-  - 超期后直接显示**红色 `过期` / `Expired`**
-  - 新会话尚未建立缓存时默认自动隐藏，保持界面干净
-- **紧凑型 274px 决策浮窗**：
-  - 实时展示状态色点、剩余倒计时与保鲜进度条、上下文 Token 体量
-  - 计算当前模型的上轮缓存命中率、`趁热发 vs 冷读` 成本对比、本轮命中可省差价与本会话累计已省金额
-  - 内置 **「缓存设置」** 快速抽屉与 **「隐藏胶囊」** 按钮
-- **独立配置页与全局启停**：
-  - 在 Antigravity **Customizations -> Plugins** 中自带插件总开关
-  - 在 Antigravity 辅助面板中提供独立的 **Cache Timer** 可视化配置页（含 3 态实时预览）
-  - 支持自由调节有效窗口（3m / 5m / 10m / 15m / 1h）、预警提前量、显示内容模式、悬停/点击触发、仅图标模式与静谧灰配色
-- **零依赖、零侵入、抗更新**：
-  - 纯 Node.js >= 22.13 内置模块（`node:sqlite` + 原生 `WebSocket`），零 `npm install`
-  - 纯原生 DOM + 语义 CSS 变量注入（`data-agy-ext-root="cache-tool"`），不依赖 Antigravity 混淆 React 变量，也不改动 `agy-powertools` 任何文件
+## Core Capabilities
 
----
+- **Active Silent Keep-Alive (Default ON)**:
+  - Periodically renews the focused conversation's KV prefix cache using the exact parent `modelEnum` and immediately reverts the ping turn with `{ conversationOnly: true }` (never touches workspace files).
+  - Race-safe rollback: only reverts if no concurrent user turn was appended during the ~2.5s probe flight.
+  - Typing-safe & idle-only: automatically defers if the conversation is running or if you have unsent text in the composer; automatically sleeps after `keepaliveMaxIdleMin` (default 25 min) of user inactivity.
+- **AIMD Adaptive TTL Engine (Follows Upstream Policy Changes)**:
+  - Learns per-model empirical TTL online from both real turns and probes.
+  - **2-Strike Anti-Replica-Hopping Debounce**: a single `0%` miss is ignored as a transient replica hop; 2 consecutive misses trigger multiplicative interval shrink (`×0.65` down to `90s`).
+  - **Sustained-Streak Relaxation**: 10 consecutive clean hits (`≥85%`) cautiously widen the interval (`+15%` up to `600s`) to save quota.
+  - **Automatic Circuit Breaker**: trips for 2 hours if misses persist at the `90s` floor or if real turns after keep-alive stop hitting (e.g., if upstream stops honoring sliding renewal).
+- **Bottom-Bar Countdown & Decision Popover**:
+  - Green countdown while fresh (resets automatically after each silent renewal), amber warning near boundary, red `过期` (`Expired`) after expiry.
+  - Popover displays live keep-alive status, learned TTL/interval/hit-rate, warm-vs-cold cost delta, a quick toggle, and a **Keep Warm Now** manual trigger.
+  - Dedicated Antigravity side-pane settings page (`Cache Keep-Alive`) with per-model adaptive telemetry.
 
-## 安装与卸载 / Install & Uninstall
+## Install & Uninstall
 
-### 环境要求 / Requirements
-- Antigravity 2.0（需开启本地调试端口；若已使用 Agy Powertools，会自动满足）
-- Node.js >= 22.13（或客户端自带运行环境）
-
-### 安装 / Install
-```sh
-git clone https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool.git
-cd agy-powertools-mods-cache-tool
+```bash
+# Install locally into ~/.gemini/config/plugins/agy-powertools-mods-cache-tool
 sh ./install.sh
-```
 
-### 卸载 / Uninstall
-在 Antigravity **Customizations -> Plugins** 中直接停用/卸载，或运行：
-```sh
+# Uninstall cleanly
 sh ./uninstall.sh
-# 若需保留个人配置：
-sh ./uninstall.sh --keep-settings
 ```
 
----
+## Runtime Scope & Security Disclosure
 
-## 运行测试 / Tests
-
-```sh
-npm test
-```
-
----
-
-## 安全与权限范围说明 / Runtime Scope & Privacy
-
-- **仅只读读取的本地路径**：
-  - `~/.gemini/antigravity/conversations/<id>.db`（只读 SQLite，仅解析最新请求时间戳、模型名与输入/缓存 Token 数，不读取聊天正文）
-  - `~/Library/Application Support/Antigravity/DevToolsActivePort`（或对应平台的 `DevToolsActivePort`，仅连接本机回环 `127.0.0.1`）
-  - `~/.gemini/antigravity/plugin_data/agy-powertools/settings.json` 与 `exchange-rates.json`（可选只读同步界面语言与币种汇率，绝不写入）
-- **自身数据目录**：
-  - `~/.gemini/antigravity/plugin_data/agy-powertools-mods-cache-tool/settings.json`
-- **网络访问**：仅限本机回环地址 `127.0.0.1`，**零外网请求**，不接触任何账号凭据、OAuth Token 或系统钥匙串。
-- **不修改任何客户端二进制或 `app.asar`**。
-
----
+- **Read-only filesystem access**: reads `~/.gemini/antigravity/conversations/*.db` (SQLite `PRAGMA query_only=ON`) and optionally `~/.gemini/antigravity/plugin_data/agy-powertools/{settings,exchange-rates}.json` (language & currency preferences only; never touches credentials or Keychain).
+- **Plugin data directory**: writes only to `~/.gemini/antigravity/plugin_data/agy-powertools-mods-cache-tool/{settings,keepalive-state}.json` (`0600`).
+- **Localhost only**: connects exclusively to Antigravity's local CDP endpoint (`127.0.0.1` via `DevToolsActivePort`) and serves its sidecar Web UI on `127.0.0.1` authenticated with `SIDECAR_TOKEN`. Makes **zero** external network requests.
+- **Zero tampering**: never modifies `app.asar`, Antigravity binaries, or any `agy-powertools` files; uses safe DOM APIs only (no `innerHTML` or `eval`).
 
 ## License
 
-[MIT](LICENSE)
+MIT
