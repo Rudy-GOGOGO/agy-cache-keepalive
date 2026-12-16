@@ -7,11 +7,11 @@ export const KEEPALIVE_MARKER = '[cache-keepalive]';
 export const KEEPALIVE_PROMPT = `${KEEPALIVE_MARKER} Reply ONLY with a single dot: .`;
 
 const MIN_INTERVAL_SEC = 90;
-const MAX_INTERVAL_SEC = 600;
+const MAX_INTERVAL_SEC = 480;
 const MIN_TTL_SEC = 180;
 const MAX_TTL_SEC = 1200;
-const DEFAULT_TTL_SEC = 480;
-const DEFAULT_INTERVAL_SEC = 240;
+const DEFAULT_TTL_SEC = 540;
+const DEFAULT_INTERVAL_SEC = 360;
 const HIT_THRESHOLD_PCT = 75;
 const MISS_THRESHOLD_PCT = 50;
 const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours

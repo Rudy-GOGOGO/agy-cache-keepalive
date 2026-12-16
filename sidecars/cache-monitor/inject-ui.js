@@ -27,10 +27,10 @@
     enabled: true,
     keepaliveEnabled: true,
     keepaliveAdaptive: true,
-    keepaliveIntervalSec: 240,
+    keepaliveIntervalSec: 360,
     keepaliveMinContextTokens: 32000,
     keepaliveMaxIdleMin: 25,
-    ttlSec: 480,
+    ttlSec: 540,
     warnSec: 60,
     labelMode: 'countdown',
     hideWhenCold: true,
@@ -931,11 +931,11 @@
       addCheck(txt('自适应策略（跟调 TTL）', 'Adaptive AIMD TTL'), 'keepaliveAdaptive', settings.keepaliveAdaptive);
 
       addSelect(txt('保活周期（基准）', 'Keep-alive interval'), 'keepaliveIntervalSec', settings.keepaliveIntervalSec, [
-        [120, txt('2 分钟', '2 min')],
         [180, txt('3 分钟', '3 min')],
-        [240, txt('4 分钟（推荐）', '4 min (Rec)')],
+        [240, txt('4 分钟', '4 min')],
         [300, txt('5 分钟', '5 min')],
-        [360, txt('6 分钟', '6 min')],
+        [360, txt('6 分钟（推荐）', '6 min (Rec)')],
+        [420, txt('7 分钟', '7 min')],
         [480, txt('8 分钟', '8 min')]
       ], true);
 

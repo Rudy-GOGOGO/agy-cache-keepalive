@@ -174,14 +174,14 @@ function renderHtml(version) {
       <label class="row">
         <span class="meta">
           <span class="title">保活间隔（基准 / 手动）</span>
-          <span class="desc">默认 4 分钟（自适应模式下作为初始起点动态调节）。</span>
+          <span class="desc">默认 6 分钟（自适应模式下作为初始起点动态调节，上限 8 分钟）。</span>
         </span>
         <select id="f-keepaliveIntervalSec">
-          <option value="120">2 分钟</option>
           <option value="180">3 分钟</option>
-          <option value="240">4 分钟（推荐）</option>
+          <option value="240">4 分钟</option>
           <option value="300">5 分钟</option>
-          <option value="360">6 分钟</option>
+          <option value="360">6 分钟（推荐）</option>
+          <option value="420">7 分钟</option>
           <option value="480">8 分钟</option>
         </select>
       </label>
@@ -237,12 +237,13 @@ function renderHtml(version) {
       <label class="row">
         <span class="meta">
           <span class="title">默认估算窗口（非自适应时使用）</span>
-          <span class="desc">实测 Antigravity 通道窗口约 8–11 分钟，默认 8 分钟。</span>
+          <span class="desc">实测 Antigravity 通道高峰期窗口约 8–10 分钟，默认 9 分钟。</span>
         </span>
         <select id="f-ttlSec">
           <option value="180">3 分钟</option>
           <option value="300">5 分钟</option>
-          <option value="480">8 分钟（推荐）</option>
+          <option value="480">8 分钟</option>
+          <option value="540">9 分钟（推荐）</option>
           <option value="600">10 分钟</option>
           <option value="900">15 分钟</option>
           <option value="3600">1 小时</option>

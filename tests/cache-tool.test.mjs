@@ -36,7 +36,7 @@ test('settings store validates defaults, keep-alive keys, and rejects invalid pa
     assert.deepEqual(store.get(), DEFAULT_SETTINGS);
     assert.equal(store.get().keepaliveEnabled, true);
     assert.equal(store.get().keepaliveAdaptive, true);
-    assert.equal(store.get().keepaliveIntervalSec, 240);
+    assert.equal(store.get().keepaliveIntervalSec, 360);
 
     const updated = store.set({
       keepaliveEnabled: false,
@@ -145,43 +145,43 @@ test('adaptive keep-alive engine debounces 1-strike replica hop and AIMD-shrinks
     const engine = createKeepAliveEngine({ dir });
     const now = 1_797_100_000_000;
 
-    // 1st miss -> debounced as possible replica hop (interval stays 240s, no breaker).
+    // 1st miss -> debounced as possible replica hop (interval stays 360s, no breaker).
     let entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
-      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now
+      gapSec: 360, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now
     });
     assert.equal(entry.consecutiveMisses, 1);
-    assert.equal(entry.currentIntervalSec, 240);
+    assert.equal(entry.currentIntervalSec, 360);
     assert.equal(entry.breakerUntilMs, 0);
 
     // Hit immediately recovers -> resets consecutiveMisses!
     entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
-      gapSec: 240, hitPct: 97.6, source: 'probe', outputTokens: 20, nowMs: now + 60_000
+      gapSec: 360, hitPct: 97.6, source: 'probe', outputTokens: 20, nowMs: now + 60_000
     });
     assert.equal(entry.consecutiveMisses, 0);
-    assert.equal(entry.currentIntervalSec, 240);
+    assert.equal(entry.currentIntervalSec, 360);
 
-    // 2 consecutive misses -> AIMD multiplicative shrink (240 * 0.65 = 156s)
+    // 2 consecutive misses -> AIMD multiplicative shrink (360 * 0.65 = 234s)
     engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
-      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 120_000
+      gapSec: 360, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 120_000
     });
     entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
-      gapSec: 240, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 360_000
+      gapSec: 360, hitPct: 0, source: 'probe', outputTokens: 20, nowMs: now + 360_000
     });
-    assert.equal(entry.currentIntervalSec, 156);
+    assert.equal(entry.currentIntervalSec, 234);
     assert.equal(entry.consecutiveMisses, 0);
     assert.equal(entry.breakerUntilMs, 0);
 
-    // Further 2-strike shrinks down to floor (156 -> 101 -> 90), then trips breaker!
-    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 156, hitPct: 0, source: 'probe', nowMs: now + 500_000 });
-    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 156, hitPct: 0, source: 'probe', nowMs: now + 660_000 });
-    assert.equal(entry.currentIntervalSec, 101);
+    // Further 2-strike shrinks down to floor (234 -> 152 -> 99), then trips breaker!
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 234, hitPct: 0, source: 'probe', nowMs: now + 500_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 234, hitPct: 0, source: 'probe', nowMs: now + 660_000 });
+    assert.equal(entry.currentIntervalSec, 152);
 
-    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 101, hitPct: 0, source: 'probe', nowMs: now + 760_000 });
-    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 101, hitPct: 0, source: 'probe', nowMs: now + 860_000 });
-    assert.equal(entry.currentIntervalSec, 90);
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 152, hitPct: 0, source: 'probe', nowMs: now + 760_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 152, hitPct: 0, source: 'probe', nowMs: now + 860_000 });
+    assert.equal(entry.currentIntervalSec, 99);
 
-    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 90, hitPct: 0, source: 'probe', nowMs: now + 960_000 });
-    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 90, hitPct: 0, source: 'probe', nowMs: now + 1_060_000 });
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 99, hitPct: 0, source: 'probe', nowMs: now + 960_000 });
+    entry = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 99, hitPct: 0, source: 'probe', nowMs: now + 1_060_000 });
     assert.ok(entry.breakerUntilMs > now + 1_060_000);
 
     // Reset breaker clears cleanly.
