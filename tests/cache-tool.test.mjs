@@ -244,3 +244,42 @@ test('eligibility gate enforces min tokens, AFK cutoff, running state, and compo
   assert.equal(afk.shouldProbe, false);
   assert.equal(afk.state, 'paused_afk');
 });
+
+test('ingestSnapshot deduplicates across restarts and newer hits supersede old eviction caps', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-dedup-'));
+  try {
+    const now = 1_797_300_000_000;
+    const engine1 = createKeepAliveEngine({ dir });
+    const snap = {
+      conversationId: 'conv-dedup',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      lastRequestAtMs: now - 10_000,
+      lastGen: { idx: 5, hitPct: 99.1 },
+      recentTransitions: [
+        { genIdx: 4, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 300, hitPct: 98.5, timestampMs: now - 300_000 },
+        { genIdx: 5, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 560, hitPct: 99.1, timestampMs: now - 10_000 }
+      ]
+    };
+    engine1.ingestSnapshot(snap, now);
+    const count1 = engine1.getSummary(now).models[0].sampleCount;
+    assert.equal(count1, 2);
+
+    // Simulate sidecar restart loading persisted state and re-reading the same DB snapshot.
+    const engine2 = createKeepAliveEngine({ dir });
+    engine2.ingestSnapshot(snap, now + 5000);
+    assert.equal(engine2.getSummary(now + 5000).models[0].sampleCount, 2);
+
+    // Verify old eviction cap at 250s is lifted once a newer 560s hit arrives.
+    engine2.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 250, hitPct: 0, source: 'probe', nowMs: now + 10_000 });
+    engine2.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 250, hitPct: 0, source: 'probe', nowMs: now + 20_000 });
+    const cappedTtl = engine2.getSummary(now + 20_000).models[0].estimatedTtlSec;
+    assert.ok(cappedTtl <= 220);
+
+    engine2.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 560, hitPct: 99.0, source: 'real', nowMs: now + 60_000 });
+    const recoveredTtl = engine2.getSummary(now + 60_000).models[0].estimatedTtlSec;
+    assert.ok(recoveredTtl > 350, `Expected recovered TTL > 350, got ${recoveredTtl}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

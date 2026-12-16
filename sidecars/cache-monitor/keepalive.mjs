@@ -80,9 +80,15 @@ function recomputeEstimatedTtl(entry, nowMs) {
     .map(s => s.gapSec)
     .sort((a, b) => a - b);
 
-  // Use confirmed eviction samples (either 2nd strike or explicit eviction) to bound upper TTL.
+  // Only let confirmed evictions cap TTL if they haven't been refuted by newer high-hit samples at >= gap.
   const evictGaps = recent
-    .filter(s => s.confirmedEvict && s.gapSec >= 60)
+    .filter(s => {
+      if (!s.confirmedEvict || s.gapSec < 60) return false;
+      const refutedByNewerHit = recent.some(
+        other => other.ts > s.ts && other.hitPct >= HIT_THRESHOLD_PCT && other.gapSec >= s.gapSec
+      );
+      return !refutedByNewerHit;
+    })
     .map(s => s.gapSec)
     .sort((a, b) => a - b);
 
@@ -343,10 +349,19 @@ export function createKeepAliveEngine({
   function ingestSnapshot(snapshot, nowMs = Date.now()) {
     if (!snapshot?.conversationId) return;
     const rt = getOrCreateConv(snapshot.conversationId);
+    // CRITICAL: Never ingest SQLite transitions while our own keep-alive probe is in flight,
+    // otherwise the transient pre-revert probe row gets double-counted as both "real" and "probe"!
+    if (rt.probing) return;
+
+    const modelEntry = getOrCreateModel(snapshot.modelKey, snapshot.modelName);
+    const newestPersistedRealTs = (modelEntry.samples || []).reduce(
+      (maxTs, s) => (s.source === 'real' && s.ts > maxTs ? s.ts : maxTs),
+      0
+    );
 
     // Detect if a new REAL user turn arrived after our keep-alive probe!
     const lastIdx = snapshot.lastGen?.idx ?? -1;
-    if (rt.awaitingPostWarmCheck && lastIdx > rt.lastRealGenIdxSeen && snapshot.lastRequestAtMs > rt.lastProbeAtMs) {
+    if (rt.awaitingPostWarmCheck && lastIdx > rt.lastRealGenIdxSeen && snapshot.lastRequestAtMs > rt.lastProbeAtMs + 2500) {
       const gapSec = Math.max(1, Math.round((snapshot.lastRequestAtMs - rt.lastProbeAtMs) / 1000));
       rt.awaitingPostWarmCheck = false;
       rt.probeCount = 0; // Reset idle probe counter on real user interaction
@@ -355,7 +370,7 @@ export function createKeepAliveEngine({
         hitPct: snapshot.lastGen?.hitPct ?? 0,
         source: 'real',
         isPostWarmReal: true,
-        nowMs
+        nowMs: snapshot.lastRequestAtMs
       });
     }
     if (lastIdx > rt.lastRealGenIdxSeen) {
@@ -363,6 +378,9 @@ export function createKeepAliveEngine({
     }
 
     for (const tr of snapshot.recentTransitions || []) {
+      if (tr.timestampMs <= newestPersistedRealTs) continue;
+      // Skip any transition timestamp falling within 5s of our own probe completion window.
+      if (rt.lastProbeAtMs && Math.abs(tr.timestampMs - rt.lastProbeAtMs) <= 5000) continue;
       const key = `${snapshot.conversationId}:${tr.genIdx}:${tr.timestampMs}`;
       if (seenTransitionKeys.has(key)) continue;
       seenTransitionKeys.add(key);
