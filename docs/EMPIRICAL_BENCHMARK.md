@@ -4,7 +4,7 @@
 
 # Antigravity 2.0 Prompt Cache Empirical Benchmark & Methodology
 
-This report documents the **three prospective controlled experiments** behind the `agy-powertools-mods-cache-tool` v2.0 architecture. All measurements come directly from live Antigravity subscription channels (no retrospective guesswork), and every script is open-sourced under [`benchmarks/`](../benchmarks/README.md) for local reproduction.
+This report documents the **three prospective controlled experiments** behind the `agy-cache-keepalive` v2.0 architecture. All measurements come directly from live Antigravity subscription channels (no retrospective guesswork), and every script is open-sourced under [`benchmarks/`](../benchmarks/README.md) for local reproduction.
 
 ---
 

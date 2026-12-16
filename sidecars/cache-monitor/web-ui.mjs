@@ -228,7 +228,7 @@ function renderHtml(version) {
       <label class="row">
         <span class="meta">
           <span class="title">激活底栏缓存胶囊</span>
-          <span class="desc">独立伴生插件，完全脱离 Agy Powertools 更新周期，升级互不影响。</span>
+          <span class="desc">独立 Antigravity 2.0 插件，可与 Agy Powertools 和平共存，升级互不影响。</span>
         </span>
         <input id="f-enabled" type="checkbox" />
       </label>

@@ -1,10 +1,10 @@
 {
-  "name": "agy-powertools-mods-cache-tool",
-  "displayName": "Cache Keep-Alive & Timer",
+  "name": "agy-cache-keepalive",
+  "displayName": "Cache Keep-Alive",
   "version": "2.0.0",
   "author": "Rudy-GOGOGO",
-  "homepage": "https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool",
-  "repository": "https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool",
-  "description": "Standalone adaptive prompt-cache keep-alive engine and countdown timer for Antigravity 2.0, fully decoupled from Agy Powertools.",
+  "homepage": "https://github.com/Rudy-GOGOGO/agy-cache-keepalive",
+  "repository": "https://github.com/Rudy-GOGOGO/agy-cache-keepalive",
+  "description": "Standalone adaptive prompt-cache keep-alive engine and countdown timer for Antigravity 2.0.",
   "logo": "assets/logo.svg"
 }

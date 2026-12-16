@@ -1,6 +1,6 @@
 <div align="center">
 
-# 缓存保活与倒计时 (`agy-powertools-mods-cache-tool`)
+# agy-cache-keepalive
 
 **Antigravity 2.0 独立自适应 Prompt Cache 主动保活引擎与底栏倒计时插件**
 
@@ -10,9 +10,9 @@
 
 ---
 
-专为 **Antigravity 2.0** 打造的独立社区伴生插件，核心提供**自适应主动前缀缓存保活引擎**，同时附带底栏实时保鲜倒计时与趁热/冷读成本估算浮窗——完全脱离 `agy-powertools` 更新周期，双方升级互不影响。
+专为 **Antigravity 2.0** 打造的独立开源插件，核心提供**自适应主动前缀缓存保活引擎**，同时附带底栏实时保鲜倒计时与趁热/冷读成本估算浮窗——零外部依赖，可独立运行，也可与 `agy-powertools` 等插件和平共存。
 
-> **独立伴生插件**：平级安装于 `~/.gemini/config/plugins/agy-powertools-mods-cache-tool/`，不改动 `agy-powertools/` 或 Antigravity 应用本体中的任何文件。
+> **100% 独立运行**：安装于 `~/.gemini/config/plugins/agy-cache-keepalive/`，不依赖任何第三方插件，也不改动 Antigravity 应用本体文件。
 
 ## 为什么做 v2.0（实证发现）
 
@@ -50,10 +50,10 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool.git
-cd agy-powertools-mods-cache-tool
+git clone https://github.com/Rudy-GOGOGO/agy-cache-keepalive.git
+cd agy-cache-keepalive
 
-# 安装至 ~/.gemini/config/plugins/agy-powertools-mods-cache-tool
+# 安装至 ~/.gemini/config/plugins/agy-cache-keepalive
 sh ./install.sh
 
 # 运行单元测试
@@ -66,7 +66,7 @@ sh ./uninstall.sh
 ## 运行权限与安全声明
 
 - **只读访问会话数据库**：以 SQLite 只读模式（`PRAGMA query_only=ON`）读取 `~/.gemini/antigravity/conversations/*.db`，并可选只读读取 `~/.gemini/antigravity/plugin_data/agy-powertools/{settings,exchange-rates}.json`（仅同步语言与汇率，绝不触碰任何密钥或钥匙串）。
-- **数据完全隔离**：仅写入 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-cache-tool/{settings,keepalive-state}.json`（权限 `0600`）。
+- **数据完全隔离**：仅写入 `~/.gemini/antigravity/plugin_data/agy-cache-keepalive/{settings,keepalive-state}.json`（权限 `0600`）。
 - **纯本机通信（零第三方外网请求）**：仅连接本机 `127.0.0.1` 的 Antigravity CDP 端口与经 `SIDECAR_TOKEN` 鉴权的本地 Web UI，不向任何第三方服务器发送数据。
 - **零篡改原则**：绝不修改 `app.asar`、Antigravity 客户端二进制或 `agy-powertools` 目录内任何文件；前端完全使用安全 DOM API（无 `innerHTML` 或 `eval`）。
 

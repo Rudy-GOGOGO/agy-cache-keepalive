@@ -8,8 +8,8 @@ for arg in "$@"; do
   fi
 done
 
-TARGET_DIR="${HOME}/.gemini/config/plugins/agy-powertools-mods-cache-tool"
-DATA_DIR="${HOME}/.gemini/antigravity/plugin_data/agy-powertools-mods-cache-tool"
+TARGET_DIR="${HOME}/.gemini/config/plugins/agy-cache-keepalive"
+DATA_DIR="${HOME}/.gemini/antigravity/plugin_data/agy-cache-keepalive"
 
 rm -rf "${TARGET_DIR}"
 echo "Removed ${TARGET_DIR}"

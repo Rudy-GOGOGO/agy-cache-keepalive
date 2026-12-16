@@ -2,9 +2,9 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-TARGET_DIR="${HOME}/.gemini/config/plugins/agy-powertools-mods-cache-tool"
+TARGET_DIR="${HOME}/.gemini/config/plugins/agy-cache-keepalive"
 
-echo "Installing Cache Timer to ${TARGET_DIR}..."
+echo "Installing agy-cache-keepalive to ${TARGET_DIR}..."
 rm -rf "${TARGET_DIR}"
 mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/sidecars/cache-monitor"
 
@@ -14,5 +14,5 @@ cp "${SCRIPT_DIR}/LICENSE" "${TARGET_DIR}/LICENSE"
 cp "${SCRIPT_DIR}/assets/logo.svg" "${TARGET_DIR}/assets/logo.svg"
 cp "${SCRIPT_DIR}/sidecars/cache-monitor/"* "${TARGET_DIR}/sidecars/cache-monitor/"
 
-echo "Installed agy-powertools-mods-cache-tool successfully."
+echo "Installed agy-cache-keepalive successfully."
 echo "Restart Antigravity (or toggle the plugin in Customizations -> Plugins) if the sidecar does not reload automatically."

@@ -4,7 +4,7 @@
 
 # Antigravity 2.0 Prompt Cache 实证测试方法与结论报告
 
-本报告记录了 `agy-powertools-mods-cache-tool` v2.0 架构选型背后的**三组前瞻性控制变量实证实验**，全部数据均来自真实 Antigravity 订阅通道（无离线估算、无历史日志拼凑），所有测试脚本均已开源在 [`benchmarks/`](../benchmarks/README.zh-CN.md) 目录供本地复现。
+本报告记录了 `agy-cache-keepalive` v2.0 架构选型背后的**三组前瞻性控制变量实证实验**，全部数据均来自真实 Antigravity 订阅通道（无离线估算、无历史日志拼凑），所有测试脚本均已开源在 [`benchmarks/`](../benchmarks/README.zh-CN.md) 目录供本地复现。
 
 ---
 

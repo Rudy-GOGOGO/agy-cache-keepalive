@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export const PLUGIN_ID = 'agy-powertools-mods-cache-tool';
+export const PLUGIN_ID = 'agy-cache-keepalive';
 export const LABEL_MODES = Object.freeze(['countdown', 'both', 'status']);
 export const POPOVER_TRIGGERS = Object.freeze(['hover', 'click']);
 
