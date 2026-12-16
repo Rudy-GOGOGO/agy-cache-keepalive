@@ -6,7 +6,7 @@ Standalone **Antigravity 2.0** companion plugin providing an **active, adaptive 
 
 ## Why v2.0 Exists (Empirical Findings)
 
-Controlled prospective tests on Antigravity Desktop (`Gemini 4 Neon (High)`, ~90K–125K tokens) showed:
+Controlled prospective tests on Antigravity Desktop & CLI (`Gemini 4 Neon (High)`, ~90K–125K tokens) showed:
 1. **Side-channel probes fail to hit parent KV cache**:
    - `/btw` (`trajectoryType: 22`) gets a new `sessionID` and divergent system prefix → **0% hit**.
    - `forkConversation` gets a new `sessionID` and `Conversation ID` prefix → **0% hit**.
@@ -14,6 +14,10 @@ Controlled prospective tests on Antigravity Desktop (`Gemini 4 Neon (High)`, ~90
    - Sending a minimal single-token turn on the active conversation using the exact parent `modelEnum` hits **97.6%–97.7%** cache (`~21` output tokens total), then immediately rolling back via `revertToIndex(..., { conversationOnly: true })` restores `steps` to the exact pre-probe count (**zero chat history pollution**, **zero workspace file changes**).
 3. **Upstream implicit caching TTL is dynamic**:
    - Google's implicit caching is best-effort with no fixed SLA; our tests observed eviction around `8.3–10.3m` during peak hours and survival past `11.0m` during off-peak hours, plus ~`6.7%` single-request replica hopping.
+
+Full methodology, raw tables, and reproducible scripts:
+- Empirical report: [`docs/EMPIRICAL_BENCHMARK.md`](./docs/EMPIRICAL_BENCHMARK.md)
+- Benchmark suite: [`benchmarks/`](./benchmarks/) (`cli-ttl-and-keepalive.mjs`, `desktop-channel-probe.mjs`, `desktop-ab-renewal.mjs`)
 
 ## Core Capabilities
 
