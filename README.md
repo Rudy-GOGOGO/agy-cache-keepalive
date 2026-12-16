@@ -1,4 +1,14 @@
+<div align="center">
+
 # Cache Keep-Alive & Timer (`agy-powertools-mods-cache-tool`)
+
+**Adaptive Prompt-Cache Keep-Alive Engine & Countdown Timer for Antigravity 2.0**
+
+**English** | [简体中文](./README.zh-CN.md)
+
+</div>
+
+---
 
 Standalone **Antigravity 2.0** companion plugin providing an **active, adaptive prompt-cache keep-alive engine** plus a bottom-bar cache freshness countdown and warm-vs-cold cost estimator — 100% decoupled from `agy-powertools` updates.
 
@@ -7,7 +17,8 @@ Standalone **Antigravity 2.0** companion plugin providing an **active, adaptive 
 ## Why v2.0 Exists (Empirical Findings)
 
 Controlled prospective tests on Antigravity Desktop & CLI (`Gemini 4 Neon (High)`, ~90K–125K tokens) showed:
-1. **Side-channel probes fail to hit parent KV cache**:
+
+1. **Side-channel probes fail to hit the parent KV cache**:
    - `/btw` (`trajectoryType: 22`) gets a new `sessionID` and divergent system prefix → **0% hit**.
    - `forkConversation` gets a new `sessionID` and `Conversation ID` prefix → **0% hit**.
 2. **Silent Ping + `conversationOnly: true` Rollback hits ~97.7% with zero pollution**:
@@ -16,8 +27,8 @@ Controlled prospective tests on Antigravity Desktop & CLI (`Gemini 4 Neon (High)
    - Google's implicit caching is best-effort with no fixed SLA; our tests observed eviction around `8.3–10.3m` during peak hours and survival past `11.0m` during off-peak hours, plus ~`6.7%` single-request replica hopping.
 
 Full methodology, raw tables, and reproducible scripts:
-- Empirical report: [`docs/EMPIRICAL_BENCHMARK.md`](./docs/EMPIRICAL_BENCHMARK.md)
-- Benchmark suite: [`benchmarks/`](./benchmarks/) (`cli-ttl-and-keepalive.mjs`, `desktop-channel-probe.mjs`, `desktop-ab-renewal.mjs`)
+- Empirical report: [English](./docs/EMPIRICAL_BENCHMARK.md) | [简体中文](./docs/EMPIRICAL_BENCHMARK.zh-CN.md)
+- Benchmark suite: [`benchmarks/`](./benchmarks/README.md) (`cli-ttl-and-keepalive.mjs`, `desktop-channel-probe.mjs`, `desktop-ab-renewal.mjs`)
 
 ## Core Capabilities
 
@@ -31,15 +42,22 @@ Full methodology, raw tables, and reproducible scripts:
   - **Sustained-Streak Relaxation**: 10 consecutive clean hits (`≥85%`) cautiously widen the interval (`+15%` up to `600s`) to save quota.
   - **Automatic Circuit Breaker**: trips for 2 hours if misses persist at the `90s` floor or if real turns after keep-alive stop hitting (e.g., if upstream stops honoring sliding renewal).
 - **Bottom-Bar Countdown & Decision Popover**:
-  - Green countdown while fresh (resets automatically after each silent renewal), amber warning near boundary, red `过期` (`Expired`) after expiry.
-  - Popover displays live keep-alive status, learned TTL/interval/hit-rate, warm-vs-cold cost delta, a quick toggle, and a **Keep Warm Now** manual trigger.
+  - Green countdown while fresh (resets automatically after each silent renewal), amber warning near boundary, red `Expired` after expiry.
+  - Popover displays live keep-alive status, learned TTL/interval/hit-rate, warm-vs-cold cost delta, a quick toggle, and a **Keep Warm** manual trigger.
   - Dedicated Antigravity side-pane settings page (`Cache Keep-Alive`) with per-model adaptive telemetry.
 
 ## Install & Uninstall
 
 ```bash
+# Clone the repo
+git clone https://github.com/Rudy-GOGOGO/agy-powertools-mods-cache-tool.git
+cd agy-powertools-mods-cache-tool
+
 # Install locally into ~/.gemini/config/plugins/agy-powertools-mods-cache-tool
 sh ./install.sh
+
+# Run unit tests
+npm test
 
 # Uninstall cleanly
 sh ./uninstall.sh

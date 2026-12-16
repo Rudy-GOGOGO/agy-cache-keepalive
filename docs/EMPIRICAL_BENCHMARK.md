@@ -1,101 +1,105 @@
-# Antigravity 2.0 Prompt Cache 实证测试方法与结论报告
-
-本报告记录了 `agy-powertools-mods-cache-tool` v2.0 架构选型背后的**三组前瞻性控制变量实证实验**，全部数据均来自真实 Antigravity 订阅通道（无离线估算、无历史日志拼凑），所有测试脚本均已开源在 [`benchmarks/`](../benchmarks/) 目录供本地复现。
+**English** | [简体中文](./EMPIRICAL_BENCHMARK.zh-CN.md)
 
 ---
 
-## 核心结论速览
+# Antigravity 2.0 Prompt Cache Empirical Benchmark & Methodology
 
-| 验证维度 | 实证结论 | 关键证据 |
+This report documents the **three prospective controlled experiments** behind the `agy-powertools-mods-cache-tool` v2.0 architecture. All measurements come directly from live Antigravity subscription channels (no retrospective guesswork), and every script is open-sourced under [`benchmarks/`](../benchmarks/README.md) for local reproduction.
+
+---
+
+## Key Findings at a Glance
+
+| Dimension | Empirical Conclusion | Primary Evidence |
 | :--- | :--- | :--- |
-| **1. 隐式缓存 TTL 是否固定 5 分钟？** | **否——动态 LRU，随负载浮动** | 同模型 `Gemini 4 Neon (High)`：早高峰（08:45，~124K tok）在 `500s`（8.3m）仍 `98.2%` 命中、`618s`（10.3m）归零；午间（11:54，~90K tok）对照组静默 `660s`（11.0m）仍维持 `97.58%` 命中 |
-| **2. 读续期（Refresh-on-Read）是否生效？** | **证实有效** | `K_180s` 经 4 次周期探针跨越 **13.0 分钟**（超过同批次 `S_600s` 10.3m 失效点），全程 5/5 轮（含末次真实追问）维持 **`98.2%`** 命中 |
-| **3. 多副本漂移（Replica Hopping）** | **证实存在（~6.7% 偶发概率）** | 30 次短间隔热请求中出现 2 次超短间隔（`29s`、`33s`）突发 `0%` Miss，7 秒后补测立即恢复 `98.0%–98.2%`；**必须采用 2-Strike 去抖**，严禁 1-Strike 直接熔断 |
-| **4. 尾块重算边界** | **精确锁定 `2,049–2,050` tokens** | 每次热续问固定重算末尾 ~`2,050` tokens + 新增输入，125K 上下文理论命中上限稳定为 **`98.2%`** |
-| **5. 桌面端无污染保活通道选型** | **仅「原会话极简探针 + `conversationOnly: true` 静默回滚」可行** | `/btw`（`0%`）与 `forkConversation`（`0%`）均会分配新 `sessionID` 且改写前缀，完全无法命中；`agy` CLI 与桌面端 DB 隔离；方案 D 连续 4 轮 **`97.59%–97.72%`**，输出仅 `21–22` tok，`steps` 精确复原（`2 → 4 → 2`）**零污染** |
-| **6. 成本与配额杠杆** | **14.7× – 18.0× 正收益** | 125K 上下文单次保活探针约 `$0.0255`（占 5h 配额 ~`0.01%`），对比单次冷读 `$0.375`；400K 上下文杠杆达 **18×** |
+| **1. Is implicit cache TTL fixed at 5 minutes?** | **No — dynamic LRU varying with load** | On `Gemini 4 Neon (High)`: peak morning run (08:45, ~124K tok) stayed `98.2%` at `500s` (8.3m) and dropped to `0%` at `618s` (10.3m); midday run (11:54, ~90K tok) control group survived `660s` (11.0m) at `97.58%` |
+| **2. Does Refresh-on-Read renewal work?** | **Confirmed** | `K_180s` spanned **13.0 minutes** across 4 periodic probes + final real question (past `S_600s`'s 10.3m eviction cliff) with **5/5 rounds at `98.2%`** |
+| **3. Replica Hopping** | **Confirmed (~6.7% random miss rate)** | 2 of 30 short-gap warm calls missed at `29s` and `33s`, then recovered to `98.0%–98.2%` on `+7s` retry; **2-Strike debounce is mandatory** |
+| **4. Tail Recalculation Boundary** | **Exact `2,049–2,050` tokens** | Every warm turn recalculates ~`2,050` trailing tokens + delta input, fixing the 125K hit ceiling at **`98.2%`** |
+| **5. Zero-Pollution Desktop Channel** | **Only Direct Minimal Ping + `conversationOnly: true` Revert works** | `/btw` (`0%`) and `forkConversation` (`0%`) assign new `sessionID`s and alter prefixes; `agy` CLI uses an isolated DB; Scheme D achieved **`97.59%–97.72%`** across 4 turns, `21–22` out tokens, and exact step restoration (`2 → 4 → 2`) |
+| **6. Quota & Cost Leverage** | **14.7× – 18.0× ROI** | One 125K warm probe ≈ `$0.0255` (~`0.01%` 5h quota) vs `$0.375` cold read; 400K context reaches **18×** leverage |
 
 ---
 
-## 一、实验方法学（如何避免伪阳性与数据失真）
+## 1. Methodology
 
-1. **独立随机盐隔离（Anti-Cross-Contamination）**：每组实验新建独立临时会话，注入带唯一时间戳与随机盐的不可压缩结构化文本（`~90K–125K` tokens），确保不同测试桶之间绝不共享任何公共前缀。
-2. **SQLite 精确单轮读数**：不依赖汇总 UI 或估算值，直接以只读模式（`PRAGMA query_only=ON`）读取本地会话数据库 `gen_metadata` 的 Protobuf 字段（`inputTokens`、`cacheReadTokens`、`outputTokens`、`thinkingTokens`、`ttftMs`、`sessionID`）。
-3. **Miss 后双探针诊断**：实验一中一旦捕获非冷启动 `0%` Miss，立即在 `+6~7s` 触发 `Retry-1` 与 `Retry-2`，通过精确检查 `cacheReadTokens` 对齐哪一轮边界与 TTFT 变化，区分「真过期淘汰」与「随机副本漂移」。
-4. **平行 A/B 对照**：桌面端续期验证同时并发运行「保活实验组」与「静默对照组」，消除时间段与集群负载漂移带来的混淆变量。
-5. **用完即焚**：所有测试脚本在 `finally` 块中自动删除临时测试会话与数据库文件，零残留。
+1. **Unique Nonce Isolation**: Every test bucket creates a brand-new conversation seeded with incompressible structured text containing a unique timestamp + random nonce (`~90K–125K` tokens), eliminating cross-session prefix leakage.
+2. **Exact Per-Turn SQLite Readings**: Reads per-generation Protobuf fields directly from local SQLite (`PRAGMA query_only=ON`): `inputTokens`, `cacheReadTokens`, `outputTokens`, `thinkingTokens`, `ttftMs`, and `sessionID`.
+3. **Post-Miss Double-Retry Attribution**: Any unexpected `<75%` miss triggers `Retry-1` and `Retry-2` at `+6~7s` to distinguish true eviction from single-request replica hopping.
+4. **Parallel A/B Control**: Desktop renewal runs Test (Ping+Revert) and Control (Idle) concurrently to eliminate time-of-day load variance.
+5. **Auto-Cleanup**: All scripts delete throwaway conversations in `finally{}` blocks.
 
 ---
 
-## 二、实验一：静态 TTL 衰减、周期滑动续命与配额实测（CLI 通道）
+## 2. Experiment 1: Static TTL Decay, Sliding Renewal & Quota (CLI Channel)
 
-- **测试脚本**：[`benchmarks/cli-ttl-and-keepalive.mjs`](../benchmarks/cli-ttl-and-keepalive.mjs)
-- **环境与时间**：2026-12-16 08:32–08:47 (+08:00)，`Gemini 4 Neon`（`--effort high`），共 9 个独立 `~122K–125K` tokens 会话、40 次真实请求。
-- **实测真实端点**：`https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`
+- **Script**: [`benchmarks/cli-ttl-and-keepalive.mjs`](../benchmarks/cli-ttl-and-keepalive.mjs)
+- **Setup**: 2026-12-16 08:32–08:47 (+08:00), `Gemini 4 Neon` (`--effort high`), 9 isolated `~122K–125K` token conversations, 40 requests total.
+- **Observed Endpoint**: `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`
 
-### 2.1 无保活静态 TTL 衰减曲线（7 个独立静态桶）
+### 2.1 Static TTL Decay Curve (7 Independent Buckets)
 
-| 目标桶 | 实际静置 `gap` | `totalInput` | `cacheRead` | `uncachedIn` | **命中率** | `outTok` | `TTFT` | 结论 |
+| Bucket | Actual Gap | `totalInput` | `cacheRead` | `uncachedIn` | **Hit Rate** | `outTok` | `TTFT` | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `S_120s` | `133s` (2.2m) | `123,221` | `120,952` | `2,269` | **98.2%** | `10` | `2,748ms` | 满额命中 |
-| `S_180s` | `200s` (3.3m) | `121,899` | `119,621` | `2,278` | **98.1%** | `21` | `2,990ms` | 满额命中 |
-| `S_240s` | `260s` (4.3m) | `123,099` | `120,831` | `2,268` | **98.2%** | `9` | `2,905ms` | 满额命中 |
-| `S_300s` | `317s` (5.3m) | `121,747` | `119,479` | `2,268` | **98.1%** | `9` | `4,178ms` | 突破 5 分钟无衰减 |
-| `S_360s` | `387s` (6.5m) | `124,288` | `122,006` | `2,282` | **98.2%** | `19` | `2,790ms` | 满额命中 |
-| `S_480s` | `500s` (8.3m) | `124,281` | `122,013` | `2,268` | **98.2%** | `9` | `3,862ms` | 突破 8 分钟满额命中 |
-| `S_600s` | `618s` (10.3m) | `124,791` | `0` | `124,791` | **0.0%** | `10` | `3,688ms` | 首次归零（Retry-1 重建） |
+| `S_120s` | `133s` (2.2m) | `123,221` | `120,952` | `2,269` | **98.2%** | `10` | `2,748ms` | Full hit |
+| `S_180s` | `200s` (3.3m) | `121,899` | `119,621` | `2,278` | **98.1%** | `21` | `2,990ms` | Full hit |
+| `S_240s` | `260s` (4.3m) | `123,099` | `120,831` | `2,268` | **98.2%** | `9` | `2,905ms` | Full hit |
+| `S_300s` | `317s` (5.3m) | `121,747` | `119,479` | `2,268` | **98.1%** | `9` | `4,178ms` | Past 5m, no decay |
+| `S_360s` | `387s` (6.5m) | `124,288` | `122,006` | `2,282` | **98.2%** | `19` | `2,790ms` | Full hit |
+| `S_480s` | `500s` (8.3m) | `124,281` | `122,013` | `2,268` | **98.2%** | `9` | `3,862ms` | Past 8m, full hit |
+| `S_600s` | `618s` (10.3m) | `124,791` | `0` | `124,791` | **0.0%** | `10` | `3,688ms` | Evicted (rebuilt on Retry-1) |
 
-### 2.2 主动周期滑动续命（跨越 12.5–13.0 分钟）
+### 2.2 Periodic Sliding Renewal (12.5–13.0 Minutes)
 
-- **`K_180s`**（每 ~`180s` 探针 × 4 + 第 `782s` 真实语义追问）：**5/5 轮全部 `98.2%` 命中**，探针输出仅 `9` tokens。
-- **`K_240s`**（每 ~`240s` 探针 × 3，跨 `748s` 全部 `98.2%` 命中）：第 `790s`（距上次仅 `33s`）末次真实追问突发 `0%`（跳副本），`+7s` Retry-1 立即恢复 `98.0%`、Retry-2 `98.2%`。
+- **`K_180s`** (4 probes @ ~180s + real follow-up at `782s`): **5/5 rounds at `98.2%`**, probe output only `9` tokens.
+- **`K_240s`** (3 probes @ ~240s across `748s`, all `98.2%`): final follow-up after `33s` hit a random `0%` replica hop; `+7s` Retry-1 recovered to `98.0%`, Retry-2 `98.2%`.
 
-### 2.3 副本漂移率与配额消耗
+### 2.3 Replica Hopping & Quota Impact
 
-- 剔除冷启动与 `S_600s` 到期后，30 次短间隔热请求出现 2 次突发 `0%` Miss（`29s`、`33s`），实测单次随机漂移率 **~`6.7%`**。
-  - 若使用 1-Strike 熔断，连续 4 次保活有 `24.2%` 概率被误杀；改用 **2-Strike 去抖**后误杀率降至 `0.45%`。
-- 全场 40 次请求（含 9 次 122K 冷启动 + 3 次冷读 Miss）合计消耗 `gemini-5h` 配额 **`2.07%`**（`98.87% → 96.80%`）、`gemini-weekly` 配额仅 **`0.02%`**（`97.11% → 97.09%`）。
+- Across 30 short-gap warm calls, 2 hit `0%` (`29s`, `33s`) → **~`6.7%`** random miss rate.
+  - A 1-Strike breaker has a `24.2%` false-trip chance over 4 consecutive probes; **2-Strike debounce** drops that to `0.45%`.
+- All 40 requests combined (including 9 cold 122K warmups + 3 cold misses) consumed `2.07%` of `gemini-5h` (`98.87% → 96.80%`) and only `0.02%` of `gemini-weekly` (`97.11% → 97.09%`).
 
 ---
 
-## 三、实验二：Antigravity 桌面端保活通道筛选
+## 3. Experiment 2: Antigravity Desktop Channel Selection
 
-- **测试脚本**：[`benchmarks/desktop-channel-probe.mjs`](../benchmarks/desktop-channel-probe.mjs)
-- **环境与方法**：在桌面端新建独立临时会话预热至 `~84.6K` tokens，间隔 `15s`（绝对在 TTL 有效期内）依次实测 4 种通道能否命中父会话 KV 前缀缓存。
+- **Script**: [`benchmarks/desktop-channel-probe.mjs`](../benchmarks/desktop-channel-probe.mjs)
+- **Setup**: Isolated desktop conversation warmed to `~84.6K` tokens; each candidate channel tested at `15s` gap.
 
-| 候选通道 | 测试结果（`cacheRead / totalInput`） | `sessionID` 变化 | 主会话 `steps` 变化 | 选型结果 |
+| Candidate Channel | Measured Hit (`cacheRead / totalInput`) | `sessionID` | Parent `steps` | Decision |
 | :--- | :--- | :--- | :--- | :--- |
-| **A. `/btw` 副轨**（`trajectoryType: 22`） | **`0%`**（`0 / 85,512`） | 变为全新 `sessionID` | `2 → 2` | **淘汰**（前缀与路由均不同） |
-| **B. `forkConversation` 临时分支** | **`0%`**（`0 / 85,007`） | 变为全新 `sessionID` | `2 → 2` | **淘汰**（系统提示中 `Conversation ID` 改变） |
-| **C. `agy` CLI `--resume`** | 无法访问桌面端会话 | 数据库隔离 | — | **淘汰** |
-| **D. 原会话极简探针 + `revertToIndex(..., { conversationOnly: true })`** | 探针 **`97.39%`**（`82,555 / 84,767`）；回滚后下一轮真实追问 **`97.58%`**（`82,718 / 84,767`） | **保持同一 `sessionID`** | `2 → 4 → 2`（**零污染**） | **最终采用** |
+| **A. `/btw` side question** (`trajectoryType: 22`) | **`0%`** (`0 / 85,512`) | New `sessionID` | `2 → 2` | **Eliminated** |
+| **B. `forkConversation`** | **`0%`** (`0 / 85,007`) | New `sessionID` | `2 → 2` | **Eliminated** (alters `Conversation ID` in system prompt) |
+| **C. `agy` CLI `--resume`** | Unreachable | Separate DB store | — | **Eliminated** |
+| **D. Direct Minimal Ping + `revertToIndex(..., { conversationOnly: true })`** | Ping **`97.39%`** (`82,555 / 84,767`); post-revert turn **`97.58%`** (`82,718 / 84,767`) | **Same `sessionID`** | `2 → 4 → 2` (**zero pollution**) | **Selected** |
 
 ---
 
-## 四、实验三：桌面端 11 分钟同步 A/B 续期与动态 TTL 实测
+## 4. Experiment 3: Desktop 11-Minute Parallel A/B Renewal & Dynamic TTL
 
-- **测试脚本**：[`benchmarks/desktop-ab-renewal.mjs`](../benchmarks/desktop-ab-renewal.mjs)
-- **环境与时间**：2026-12-16 11:43–11:54 (+08:00)，`Gemini 4 Neon (High)`（`modelEnum: 1532`），两路独立随机盐会话同步预热至 **`~90K` tokens**。
+- **Script**: [`benchmarks/desktop-ab-renewal.mjs`](../benchmarks/desktop-ab-renewal.mjs)
+- **Setup**: 2026-12-16 11:43–11:54 (+08:00), `Gemini 4 Neon (High)` (`modelEnum: 1532`), two parallel `~90K`-token conversations.
 
-| 轮次 | 实验组（方案 D：每 180s 探针 + `conversationOnly` 回滚） | 对照组（全程静默无保活） |
+| Turn | Test Group (Scheme D: Ping + `conversationOnly` Revert @ 180s) | Control Group (Idle) |
 | :--- | :--- | :--- |
-| `t = 0s` 预热 | `89,931` tok，`steps = 2` | `89,934` tok，`steps = 2` |
-| `t = 180s` Probe #1 | **`97.59%`**（`87,874 / 90,045`），`out = 22`，`steps 2→4→2` | 静默 |
-| `t = 360s` Probe #2 | **`97.72%`**（`87,996 / 90,045`），`out = 22`，`steps 2→4→2` | 静默 |
-| `t = 540s` Probe #3 | **`97.72%`**（`87,996 / 90,045`），`out = 21`，`steps 2→4→2` | 静默 |
-| `t = 660s` (11.0m) 真实追问 | **`97.72%`**（`87,996 / 90,052`），`in = 2,056`，回滚前 `steps = 2` | **`97.58%`**（`87,877 / 90,053`），`in = 2,176` |
+| `t = 0s` Warmup | `89,931` tok, `steps = 2` | `89,934` tok, `steps = 2` |
+| `t = 180s` Probe #1 | **`97.59%`** (`87,874 / 90,045`), `out = 22`, `steps 2→4→2` | Idle |
+| `t = 360s` Probe #2 | **`97.72%`** (`87,996 / 90,045`), `out = 22`, `steps 2→4→2` | Idle |
+| `t = 540s` Probe #3 | **`97.72%`** (`87,996 / 90,045`), `out = 21`, `steps 2→4→2` | Idle |
+| `t = 660s` (11.0m) Real Turn | **`97.72%`** (`87,996 / 90,052`), `in = 2,056`, `preSteps = 2` | **`97.58%`** (`87,877 / 90,053`), `in = 2,176` |
 
-**本组实验的两个核心发现**：
-1. **方案 D 经多次循环绝对稳定**：连续 3 次「探针 + `conversationOnly` 回滚」后，缓存精确锁死在同一边界 `87,996` tokens，单次仅消耗 `21–22` output tokens，且 `steps` 全程归零无残留。
-2. **上游 TTL 存在明显时段动态漂移**：早间 `08:45` 在 `10.3m` 已淘汰，午间 `11:54` 在 `11.0m` 依然有效——这与 Google 官方文档声明隐式缓存为“无固定 SLA 的 Best-Effort 动态淘汰”完全一致。
+**Takeaways**:
+1. Repeated Ping + `conversationOnly: true` Revert cycles never invalidate the KV cache (`87,996` tokens locked across all cycles, `21–22` output tokens per probe, `0` leftover steps).
+2. Implicit cache TTL visibly shifts with server load (`10.3m` eviction at 08:45 vs `11.0m` survival at 11:54), confirming why online adaptive TTL estimation is essential.
 
 ---
 
-## 五、对 `v2.0.0` 架构设计的落地映射
+## 5. Mapping to `v2.0.0` Architecture
 
-上述实证结论直接转化为 [`keepalive.mjs`](../sidecars/cache-monitor/keepalive.mjs) 的五大机制：
-1. **通道机制**：采用实测唯一满额命中的 **方案 D（原会话同 `modelEnum` 极简探针 + 竞态安全的 `conversationOnly: true` 回滚）**。
-2. **动态跟调（AIMD）**：按模型分桶记录每次真实对话与保活样本的 `(gapSec, hitPct)`，在线估算当前有效 TTL；连续 2 次确认失效时乘性收缩周期（`×0.65` 下探至 `90s`），连续 10 次高命中时谨慎放宽 `+15%`（上限 `600s`）。
-3. **2-Strike 防副本漂移**：单次 Miss 仅记警告，不误缩周期、不误触熔断。
-4. **读续期失效熔断**：若保活后的真实请求连续未命中或缩短至 `90s` 仍连续 Miss，自动熔断保护 2 小时避免空烧配额。
-5. **安全门控**：仅在 `status === IDLE`、无输入框草稿、上下文 `≥ 32K` 且未超过空闲休眠上限（默认 `25m`）时自动触发。
+These findings directly drive [`keepalive.mjs`](../sidecars/cache-monitor/keepalive.mjs):
+1. **Channel**: Scheme D — same-model minimal ping + race-safe `conversationOnly: true` rollback.
+2. **Adaptive AIMD Controller**: Learns per-model TTL online; shrinks multiplicatively (`×0.65` to `90s` floor) on confirmed 2-Strike misses; relaxes cautiously (`+15%` to `600s` ceiling) after 10 clean hits.
+3. **2-Strike Anti-Replica-Hopping**: Debounces transient single misses without shrinking or tripping the breaker.
+4. **Automatic Circuit Breaker**: Pauses for 2 hours if misses persist at `90s` or if post-warm real turns repeatedly miss.
+5. **Safety Gates**: Runs only when `status === IDLE`, composer draft is empty, context `≥ 32K` tokens, and user idle duration is within `keepaliveMaxIdleMin` (default 25 min).
