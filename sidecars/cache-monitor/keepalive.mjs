@@ -277,6 +277,9 @@ export function evaluateKeepAliveEligibility({
   if (convRuntime?.probing) {
     return { ...base, state: 'probing', reason: 'Probe in flight' };
   }
+  if ((snapshot.trailingKeepaliveCount || 0) > 0 || convRuntime?.pendingCleanup) {
+    return { ...base, state: 'cleaning_up', reason: 'Pending cleanup of previous keep-alive turn' };
+  }
   if (modelEntry?.breakerUntilMs && nowMs < modelEntry.breakerUntilMs) {
     return {
       ...base,
@@ -369,6 +372,7 @@ export function createKeepAliveEngine({
       lastProbeSource: '',
       lastError: '',
       lastErrorAtMs: 0,
+      pendingCleanup: null,
       awaitingPostWarmCheck: false,
       lastRealGenIdxSeen: -1,
       lastIngestedRealTs: lastIngestedByConv.get(convId) || 0
@@ -410,7 +414,10 @@ export function createKeepAliveEngine({
       lastProbeReverted: typeof raw.lastProbeReverted === 'boolean' ? raw.lastProbeReverted : null,
       lastProbeSource: raw.lastProbeSource === 'manual' ? 'manual' : (raw.lastProbeSource === 'auto' ? 'auto' : ''),
       lastError: typeof raw.lastError === 'string' ? raw.lastError : '',
-      lastErrorAtMs: posMs(raw.lastErrorAtMs)
+      lastErrorAtMs: posMs(raw.lastErrorAtMs),
+      pendingCleanup: raw.pendingCleanup && typeof raw.pendingCleanup === 'object' && Number.isInteger(raw.pendingCleanup.targetRevertIdx) && raw.pendingCleanup.targetRevertIdx >= 0
+        ? { targetRevertIdx: raw.pendingCleanup.targetRevertIdx, sentAtMs: posMs(raw.pendingCleanup.sentAtMs) }
+        : null
     };
   }
 
@@ -477,6 +484,7 @@ export function createKeepAliveEngine({
           || rt.sessionProbeCount > 0
           || rt.sessionProbeErrorCount > 0
           || rt.lastError
+          || rt.pendingCleanup
         ))
         .sort((a, b) => (
           Math.max(b[1].lastProbeAtMs || 0, b[1].virtualLastWarmAtMs || 0, b[1].lastErrorAtMs || 0)
@@ -514,7 +522,8 @@ export function createKeepAliveEngine({
           lastProbeReverted: rt.lastProbeReverted,
           lastProbeSource: rt.lastProbeSource,
           lastError: rt.lastError,
-          lastErrorAtMs: rt.lastErrorAtMs
+          lastErrorAtMs: rt.lastErrorAtMs,
+          pendingCleanup: rt.pendingCleanup || null
         };
       }
 
@@ -757,8 +766,10 @@ export function createKeepAliveEngine({
     let maxIngestedTs = prevIngestedTs;
 
     // Detect if a new REAL user turn arrived after our keep-alive probe!
+    // Never treat an un-reverted orphan keep-alive probe as a real user turn.
+    const hasOrphanTail = Boolean(snapshot.lastGen?.isOrphanProbe || (snapshot.trailingKeepaliveCount || 0) > 0);
     const lastIdx = snapshot.lastGen?.idx ?? -1;
-    if (rt.awaitingPostWarmCheck && lastIdx > rt.lastRealGenIdxSeen && snapshot.lastRequestAtMs > rt.lastProbeAtMs + 2500) {
+    if (!hasOrphanTail && rt.awaitingPostWarmCheck && lastIdx > rt.lastRealGenIdxSeen && snapshot.lastRequestAtMs > rt.lastProbeAtMs + 2500) {
       const gapSec = Math.max(1, Math.round((snapshot.lastRequestAtMs - rt.lastProbeAtMs) / 1000));
       const postWarmMaxGap = Math.max(
         60,
@@ -791,7 +802,7 @@ export function createKeepAliveEngine({
     // Evaluate whether keep-alive actually rescued a returning real user turn from a cold read.
     // Strict accounting: only credit when (1) returning turn hit cache >= 75%, (2) total real-to-real idle gap
     // exceeded the baseline TTL (would have expired without keep-alive), and (3) return arrived within the post-probe warm window.
-    if (rt.awaitingRescueCheck && rt.lastProbeAtMs > 0 && snapshot.lastRequestAtMs && snapshot.lastRequestAtMs > rt.lastProbeAtMs + 2500) {
+    if (!hasOrphanTail && rt.awaitingRescueCheck && rt.lastProbeAtMs > 0 && snapshot.lastRequestAtMs && snapshot.lastRequestAtMs > rt.lastProbeAtMs + 2500) {
       let returnTurn = null;
       for (const tr of snapshot.recentTransitions || []) {
         if (tr.timestampMs > rt.lastProbeAtMs + 2500 && (!tr.prevTimestampMs || tr.prevTimestampMs <= rt.lastProbeAtMs)) {
@@ -1020,8 +1031,8 @@ export function createKeepAliveEngine({
     return res?.result?.value || null;
   }
 
-  async function tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring) {
-    if (stepsDuring !== stepsBefore + 2 || !(stepsBefore > 0)) return false;
+  async function revertToStepIndex(client, convId, targetIdx) {
+    if (!Number.isInteger(targetIdx) || targetIdx < 0) return false;
     const revExpr = `(async () => {
       const el = document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]') || document.querySelector('#root')?.firstElementChild;
       let node = el?.[Object.keys(el).find(k => k.startsWith('__reactFiber$'))], stepHandler = null;
@@ -1030,11 +1041,52 @@ export function createKeepAliveEngine({
         node = node.return;
       }
       if (!stepHandler) throw new Error('revertToIndex unavailable');
-      await stepHandler.revertToIndex(${JSON.stringify(convId)}, ${stepsBefore - 1}, { conversationOnly: true });
+      await stepHandler.revertToIndex(${JSON.stringify(convId)}, ${targetIdx}, { conversationOnly: true });
       return true;
     })()`;
     const revRes = await client.send('Runtime.evaluate', { expression: revExpr, awaitPromise: true, returnByValue: true }, 15000);
     return !revRes?.exceptionDetails;
+  }
+
+  async function tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring, trailingStartIdx = null) {
+    if (!(stepsBefore > 0)) return false;
+    const verifiedByPayload = trailingStartIdx != null && trailingStartIdx === stepsBefore;
+    const verifiedByExactDelta = trailingStartIdx == null && stepsDuring === stepsBefore + 2;
+    if (!verifiedByPayload && !verifiedByExactDelta) return false;
+    return revertToStepIndex(client, convId, stepsBefore - 1);
+  }
+
+  async function cleanupOrphanProbes({ client, convId, sessionReader, onBroadcast = () => {} }) {
+    const rt = getOrCreateConv(convId);
+    if (rt.probing) return { cleaned: false, count: 0 };
+    const snap = sessionReader.readConversation(convId, { bypassCache: true });
+    if (!snap) return { cleaned: false, count: 0 };
+
+    const startIdx = snap.trailingKeepaliveStartIdx;
+    const count = snap.trailingKeepaliveCount || 0;
+    if (startIdx == null || !(startIdx > 0) || !(count > 0)) {
+      if (rt.pendingCleanup && Date.now() - (rt.pendingCleanup.sentAtMs || 0) > 15000) {
+        // Conversation either already reverted or user sent a newer real turn after it; stop blocking.
+        rt.pendingCleanup = null;
+        persistState();
+      }
+      return { cleaned: false, count: 0 };
+    }
+
+    const live = await inspectRendererLiveState(client, convId).catch(() => null);
+    if (!live?.canRevert || live.status !== 1) {
+      return { cleaned: false, count: 0, deferred: true };
+    }
+
+    const reverted = await revertToStepIndex(client, convId, startIdx - 1).catch(() => false);
+    if (reverted) {
+      rt.pendingCleanup = null;
+      persistState();
+      onLog(`Cleaned up ${count} orphan keep-alive turn(s) on ${convId.slice(0, 8)} (reverted to step ${startIdx - 1})`);
+      onBroadcast();
+      return { cleaned: true, count };
+    }
+    return { cleaned: false, count: 0 };
   }
 
   async function executeProbe({
@@ -1050,8 +1102,17 @@ export function createKeepAliveEngine({
     const rt = getOrCreateConv(convId);
     if (rt.probing) return { ok: false, error: 'Probe already in progress' };
 
-    const preSnap = sessionReader.readConversation(convId, { bypassCache: true });
+    let preSnap = sessionReader.readConversation(convId, { bypassCache: true });
     if (!preSnap) return { ok: false, error: 'Conversation DB unavailable' };
+
+    if ((preSnap.trailingKeepaliveCount || 0) > 0) {
+      await cleanupOrphanProbes({ client, convId, sessionReader, onBroadcast });
+      preSnap = sessionReader.readConversation(convId, { bypassCache: true });
+      if (!preSnap) return { ok: false, error: 'Conversation DB unavailable' };
+      if ((preSnap.trailingKeepaliveCount || 0) > 0) {
+        return { ok: false, error: 'Previous keep-alive turn still pending cleanup' };
+      }
+    }
 
     const live = await inspectRendererLiveState(client, convId);
     if (!live?.canSend || !live?.canRevert) {
@@ -1119,11 +1180,18 @@ export function createKeepAliveEngine({
         throw new Error(sendRes.exceptionDetails.exception?.description || sendRes.exceptionDetails.text || 'Send failed');
       }
 
-      // 2. Wait for the probe generation to finish and conversation to return IDLE.
+      // Mark pending cleanup right after sending so even a timeout or sidecar restart will sweep it cleanly once idle.
+      if (stepsBefore > 0) {
+        rt.pendingCleanup = { targetRevertIdx: stepsBefore - 1, sentAtMs: Date.now() };
+        persistState();
+      }
+
+      // 2. Wait up to 120s for the probe generation to finish and conversation to return IDLE.
       let probeGen = null;
       let stepsDuring = stepsBefore;
+      let trailingStartDuring = null;
       let failedIdleCycles = 0;
-      const deadline = Date.now() + 45000;
+      const deadline = Date.now() + 120000;
       while (Date.now() < deadline) {
         await sleep(800);
         const curSnap = sessionReader.readConversation(convId, { bypassCache: true });
@@ -1133,27 +1201,33 @@ export function createKeepAliveEngine({
           if (!curLive || curLive.status === 1) {
             probeGen = curSnap.lastGen;
             stepsDuring = curSnap.stepCount;
+            trailingStartDuring = curSnap.trailingKeepaliveStartIdx;
             break;
           }
         } else if ((curSnap.rawGenCount ?? curSnap.genCount) > rawGensBefore && curLive?.status === 1) {
           // Probe generation finished with an upstream error; fast-fail after one short grace cycle and clean up steps.
           failedIdleCycles += 1;
           stepsDuring = curSnap.stepCount;
+          trailingStartDuring = curSnap.trailingKeepaliveStartIdx;
           if (failedIdleCycles >= 2) {
-            await tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring).catch(() => false);
+            const okRev = await tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring, trailingStartDuring).catch(() => false);
+            if (okRev) rt.pendingCleanup = null;
             throw new Error('Keep-alive probe returned an upstream error');
           }
         }
       }
 
       if (!probeGen) {
-        throw new Error('Timed out waiting for keep-alive probe response');
+        throw new Error('Timed out waiting for keep-alive probe response (will auto-clean once idle)');
       }
 
       // 3. Race-safe conversationOnly: true rollback!
-      // Only revert if exactly our 1 turn (+2 steps: user + assistant) was appended, so we NEVER delete a concurrent user turn.
-      const reverted = await tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring);
-      if (!reverted) {
+      // Reverts only when SQLite proves every step from stepsBefore onward is our keep-alive probe (or exact +2 fallback).
+      const reverted = await tryRevertProbeSteps(client, convId, stepsBefore, stepsDuring, trailingStartDuring);
+      if (reverted) {
+        rt.pendingCleanup = null;
+      } else {
+        rt.pendingCleanup = null;
         onLog(`Skipped rollback on ${convId}: stepCount changed ${stepsBefore} -> ${stepsDuring} (concurrent activity)`);
         if (probeGen.timestampMs) {
           markTransitionSeen(`${convId}:${probeGen.idx}:${probeGen.timestampMs}`);
@@ -1514,6 +1588,7 @@ export function createKeepAliveEngine({
     getConversationKeepAliveView,
     augmentSnapshot,
     inspectRendererLiveState,
+    cleanupOrphanProbes,
     executeProbe,
     resetBreaker,
     getSummary

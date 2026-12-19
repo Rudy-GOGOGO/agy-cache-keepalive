@@ -4,7 +4,7 @@ import { createKeepAliveEngine } from './keepalive.mjs';
 import { startCdpHost } from './cdp-host.mjs';
 import { startWebUi } from './web-ui.mjs';
 
-const version = process.env.AGY_CACHE_TOOL_VERSION || '2.4.0';
+const version = process.env.AGY_CACHE_TOOL_VERSION || '2.5.0';
 const log = msg => console.log(`[${new Date().toISOString()}] [cache-tool] ${msg}`);
 const settingsStore = createSettingsStore();
 const sessionReader = createSessionCacheReader();
@@ -143,6 +143,9 @@ const closeWebUi = await startWebUi({
     keepaliveEngine.resetBreaker(modelKey || '');
     cdpHost.broadcastRefresh();
     return keepaliveEngine.getSummary();
+  },
+  onTriggerProbe: async conversationId => {
+    return cdpHost.triggerManualProbe(conversationId);
   },
   onLog: log
 }).catch(err => {

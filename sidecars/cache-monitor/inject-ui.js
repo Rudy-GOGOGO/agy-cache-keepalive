@@ -1,6 +1,6 @@
 (() => {
   const boot = globalThis.__agyCacheToolBoot || {};
-  const VERSION = String(boot.version || '2.3.0');
+  const VERSION = String(boot.version || '2.5.0');
   const BUNDLE_HASH = String(boot.bundleHash || '');
 
   if (globalThis.__agyCacheTool?.version === VERSION && (!BUNDLE_HASH || globalThis.__agyCacheTool?.bundleHash === BUNDLE_HASH)) {
@@ -807,6 +807,8 @@
     switch (ka.state) {
       case 'probing':
         return { label: txt('正在静默保活…', 'Keeping warm…'), color: 'var(--success, #10b981)' };
+      case 'cleaning_up':
+        return { label: txt('正在清理上次探针…', 'Cleaning up previous probe…'), color: 'var(--warning, #f59e0b)' };
       case 'armed':
       case 'due': {
         const rem = ka.nextProbeAtMs ? Math.max(0, Math.ceil((ka.nextProbeAtMs - Date.now()) / 1000)) : 0;

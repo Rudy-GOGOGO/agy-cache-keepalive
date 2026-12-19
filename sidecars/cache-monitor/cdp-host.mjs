@@ -453,18 +453,77 @@ export function startCdpHost({ version = '2.3.0', settingsStore, sessionReader, 
     }
   }
 
+  async function findClientForConversation(convId) {
+    let fallback = null;
+    for (const client of clients.values()) {
+      if (client.focusedConvId === convId) return client;
+      if (!fallback) fallback = client;
+    }
+    return fallback;
+  }
+
+  async function triggerManualProbe(convId) {
+    const cid = String(convId || '').trim();
+    if (!keepaliveEngine || !cid) return { ok: false, error: 'Missing conversationId' };
+    const client = await findClientForConversation(cid);
+    if (!client) return { ok: false, error: 'No connected Antigravity window' };
+    const st = settingsStore.getState(cid);
+    return keepaliveEngine.executeProbe({
+      client,
+      convId: cid,
+      sessionReader,
+      settings: st.effective,
+      convOverrides: st.overrides,
+      manual: true,
+      onBroadcast: broadcastRefresh,
+      onProbeState: broadcastProbeState
+    });
+  }
+
+  async function sweepOrphanKeepAliveTurns(overrideItems) {
+    if (!keepaliveEngine || clients.size === 0) return;
+    const sweepIds = new Set();
+    for (const client of clients.values()) {
+      if (client.focusedConvId) sweepIds.add(client.focusedConvId);
+    }
+    for (const item of overrideItems) {
+      if (item.conversationId) sweepIds.add(item.conversationId);
+    }
+    for (const cid of recentWarmConvs.keys()) sweepIds.add(cid);
+    for (const item of sessionReader.listRecentConversationIds?.(12, 6 * 60 * 60 * 1000) || []) {
+      sweepIds.add(item.conversationId);
+    }
+
+    for (const cid of sweepIds) {
+      const snap = sessionReader.readConversation(cid);
+      if (!snap || !(snap.trailingKeepaliveCount > 0)) continue;
+      for (const client of clients.values()) {
+        const res = await keepaliveEngine.cleanupOrphanProbes({
+          client,
+          convId: cid,
+          sessionReader,
+          onBroadcast: broadcastRefresh
+        }).catch(() => null);
+        if (res?.cleaned || res?.deferred) break;
+      }
+    }
+  }
+
   async function runKeepAliveTick() {
     if (stopped || scheduling || !keepaliveEngine || clients.size === 0) return;
 
     const globalSettings = settingsStore.get();
     const overrideItems = settingsStore.listConversationOverrides();
     const hasAnyEnabledOverride = overrideItems.some(item => item.overrides.keepaliveEnabled === true);
-    // Fast-exit with zero CDP evals when keep-alive is disabled globally AND no conversation opted in.
-    if (!globalSettings.keepaliveEnabled && !hasAnyEnabledOverride) return;
 
     scheduling = true;
     const nowMs = Date.now();
     try {
+      // 0. Always sweep any leftover orphan keep-alive turns first (even when keep-alive is disabled or tripped).
+      await sweepOrphanKeepAliveTurns(overrideItems);
+
+      // Fast-exit with zero extra CDP evals when keep-alive is disabled globally AND no conversation opted in.
+      if (!globalSettings.keepaliveEnabled && !hasAnyEnabledOverride) return;
       // Prune stale recentWarmConvs entries.
       for (const [cid, seenAt] of recentWarmConvs.entries()) {
         if (nowMs - seenAt > RECENT_CONV_TTL_MS) recentWarmConvs.delete(cid);
@@ -570,11 +629,14 @@ export function startCdpHost({ version = '2.3.0', settingsStore, sessionReader, 
   timer.unref?.();
   const keepaliveTimer = setInterval(() => { void runKeepAliveTick(); }, 15000);
   keepaliveTimer.unref?.();
+  const initSweep = setTimeout(() => { void runKeepAliveTick(); }, 3000);
+  initSweep.unref?.();
   void poll();
 
   return {
     broadcastSettings,
     broadcastRefresh,
+    triggerManualProbe,
     getFocusedConversations() {
       const seen = new Set();
       const out = [];

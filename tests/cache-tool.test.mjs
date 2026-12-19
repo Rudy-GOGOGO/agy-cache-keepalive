@@ -642,7 +642,8 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
         if (body?.scope === 'conversation' && body?.conversationId) store.resetConversation(body.conversationId);
         else if (body?.scope === 'all_conversations') store.resetAllConversations();
         else store.reset();
-      }
+      },
+      onTriggerProbe: async cid => ({ ok: true, status: 'hit', hitPct: 99.1, costUsd: 0.05, reverted: true, conversationId: cid })
     });
 
     const headers = { 'x-sidecar-token': 'test-secret-token', 'Content-Type': 'application/json' };
@@ -693,6 +694,18 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
     assert.equal(res.status, 200);
     data = await res.json();
     assert.deepEqual(data.conversationOverrides, {});
+
+    // 4. Manual probe trigger endpoint works with token auth.
+    res = await fetch(`${baseUrl}/api/keepalive/trigger`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ conversationId: 'conv-1' })
+    });
+    assert.equal(res.status, 200);
+    data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.hitPct, 99.1);
+    assert.ok(data.state);
   } finally {
     if (close) await close();
     if (prevPort === undefined) delete process.env.SIDECAR_PORT;
@@ -959,5 +972,80 @@ test('keep-alive rescue attribution strictly separates tool-saved cold reads fro
     assert.equal(summary.totals.totalKeepaliveNetUsd, 0.6495);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('trailing orphan keep-alive detection prevents stacking probes and never touches real user turns', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-cache-orphan-'));
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = join(home, '.gemini', 'antigravity');
+    const convDir = join(process.env.ANTIGRAVITY_APP_DATA_DIR, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const dbPath = join(convDir, 'conv-orphan.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+
+    const t1 = 1798000000;
+    const mkMeta = sec => encodeFieldBytes(8, encodeFieldVarint(1, sec));
+    const mkGen = (inTok, cacheTok, stepIdx) => {
+      const usage = Buffer.concat([encodeFieldVarint(2, inTok), encodeFieldVarint(3, 15), encodeFieldVarint(5, cacheTok), encodeFieldVarint(6, 24)]);
+      const start = encodeFieldBytes(10, encodeFieldVarint(1, inTok + cacheTok));
+      const chat = Buffer.concat([encodeFieldVarint(3, 1532), encodeFieldBytes(4, usage), encodeFieldBytes(9, start), encodeFieldBytes(21, Buffer.from('Gemini 4 Neon (High)'))]);
+      return Buffer.concat([encodeFieldBytes(1, chat), encodeFieldVarint(2, stepIdx)]);
+    };
+
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+    const kaPrompt = Buffer.from('[cache-keepalive] Reply ONLY with a single dot: .', 'utf8');
+
+    // Real user turn at steps 0..1
+    insStep.run(0, 14, mkMeta(t1), Buffer.from('Normal user question mentioning [cache-keepalive]', 'utf8'));
+    insStep.run(1, 15, mkMeta(t1 + 5), Buffer.from('Normal reply', 'utf8'));
+    insGen.run(0, mkGen(100000, 0, 1));
+
+    // Two un-reverted orphan keep-alive turns at steps 2..5
+    insStep.run(2, 14, mkMeta(t1 + 400), kaPrompt);
+    insStep.run(3, 15, mkMeta(t1 + 520), Buffer.from('.', 'utf8'));
+    insGen.run(1, mkGen(2000, 98000, 3));
+    insStep.run(4, 14, mkMeta(t1 + 900), kaPrompt);
+    insStep.run(5, 15, mkMeta(t1 + 1020), Buffer.from('.', 'utf8'));
+    insGen.run(2, mkGen(2000, 98000, 5));
+    db.close();
+
+    const reader = createSessionCacheReader(home);
+    const snap = reader.readConversation('conv-orphan', { bypassCache: true });
+    assert.equal(snap.trailingKeepaliveStartIdx, 2);
+    assert.equal(snap.trailingKeepaliveCount, 2);
+    assert.equal(snap.lastGen.isOrphanProbe, true);
+    // Orphan probe savings must NOT inflate real session savedUsd or recentTransitions!
+    assert.equal(snap.savedUsd, 0);
+    assert.equal(snap.recentTransitions.length, 0);
+
+    // Eligibility gate MUST block sending another probe while orphan turns are pending cleanup.
+    const ev = evaluateKeepAliveEligibility({
+      snapshot: snap,
+      settings: DEFAULT_SETTINGS,
+      modelEntry: { estimatedTtlSec: 540, currentIntervalSec: 360, breakerUntilMs: 0 },
+      convRuntime: {},
+      liveState: { status: 1, hasComposerDraft: false, canSend: true, canRevert: true },
+      nowMs: (t1 + 1400) * 1000
+    });
+    assert.equal(ev.shouldProbe, false);
+    assert.equal(ev.state, 'cleaning_up');
+
+    // If a REAL user turn arrives after the orphan probe, trailingKeepaliveStartIdx MUST be null so we NEVER delete real user messages!
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)').run(6, 14, mkMeta(t1 + 1500), Buffer.from('Real user follow-up', 'utf8'));
+    db2.prepare('INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)').run(7, 15, mkMeta(t1 + 1510), Buffer.from('Real answer', 'utf8'));
+    db2.close();
+
+    const snapAfterReal = reader.readConversation('conv-orphan', { bypassCache: true });
+    assert.equal(snapAfterReal.trailingKeepaliveStartIdx, null);
+    assert.equal(snapAfterReal.trailingKeepaliveCount, 0);
+  } finally {
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    rmSync(home, { recursive: true, force: true });
   }
 });

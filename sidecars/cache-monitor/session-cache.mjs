@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fields, first, milliseconds, nested, string } from './protobuf.mjs';
 
 const VALID_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const KEEPALIVE_PROMPT_BYTES = Buffer.from('[cache-keepalive] Reply ONLY with a single dot: .', 'utf8');
 
 const KNOWN_MODEL_ENUMS = new Map([
   [342, 'GPT-OSS 120B (Medium)'],
@@ -217,7 +218,34 @@ export function createSessionCacheReader(home = homedir()) {
         } catch {}
       }
 
+      // Detect any trailing contiguous orphan keep-alive probe turns (step_type=14 with exact KEEPALIVE_PROMPT).
+      let trailingKeepaliveStartIdx = null;
+      let trailingKeepaliveCount = 0;
+      try {
+        const cols = db.prepare('PRAGMA table_info(steps)').all().map(c => c.name);
+        if (cols.includes('step_type') && cols.includes('step_payload')) {
+          const tailRows = db.prepare('SELECT idx, step_type, step_payload FROM steps ORDER BY idx DESC LIMIT 40').all().reverse();
+          let cursor = tailRows.length - 1;
+          while (cursor >= 0) {
+            let nonUserCount = 0;
+            let scan = cursor;
+            while (scan >= 0 && tailRows[scan].step_type !== 14 && nonUserCount <= 4) {
+              nonUserCount += 1;
+              scan -= 1;
+            }
+            if (scan < 0 || tailRows[scan].step_type !== 14) break;
+            const payload = tailRows[scan].step_payload;
+            const isKeepaliveUser = Boolean(payload && Buffer.from(payload).includes(KEEPALIVE_PROMPT_BYTES));
+            if (!isKeepaliveUser) break;
+            trailingKeepaliveStartIdx = tailRows[scan].idx;
+            trailingKeepaliveCount += 1;
+            cursor = scan - 1;
+          }
+        }
+      } catch {}
+
       let latestTs = 0;
+      let latestRealTs = 0;
       let latestModel = '';
       let latestModelEnum = null;
       let latestUsedTokens = 0;
@@ -237,8 +265,11 @@ export function createSessionCacheReader(home = homedir()) {
         if (!(totalIn > 0)) continue;
 
         requestCount += 1;
+        const isOrphanProbe = trailingKeepaliveStartIdx != null
+          && gen.stepIndices.length > 0
+          && Math.min(...gen.stepIndices) >= trailingKeepaliveStartIdx;
         const price = matchPrice(gen.modelName);
-        if (gen.cacheReadTokens > 0 && price.input > price.cache) {
+        if (!isOrphanProbe && gen.cacheReadTokens > 0 && price.input > price.cache) {
           savedUsd += (gen.cacheReadTokens * (price.input - price.cache)) / 1e6;
         }
 
@@ -267,9 +298,13 @@ export function createSessionCacheReader(home = homedir()) {
           ttftMs: gen.ttftMs ? Math.round(gen.ttftMs) : null,
           hitPct,
           sessionId: gen.sessionId,
+          isOrphanProbe,
           timestampMs: genTs > 0 ? Math.round(genTs) : null
         };
-        validGens.push(genInfo);
+        if (!isOrphanProbe) {
+          validGens.push(genInfo);
+          if (genTs >= latestRealTs) latestRealTs = genTs;
+        }
 
         if (genTs >= latestTs) {
           latestTs = genTs;
@@ -310,7 +345,7 @@ export function createSessionCacheReader(home = homedir()) {
 
       const snapshot = {
         conversationId: cid,
-        lastRequestAtMs: latestTs > 0 ? Math.round(latestTs) : null,
+        lastRequestAtMs: (latestRealTs || latestTs) > 0 ? Math.round(latestRealTs || latestTs) : null,
         usedTokens: latestUsedTokens,
         modelName: latestModel,
         modelEnum: latestModelEnum,
@@ -321,6 +356,8 @@ export function createSessionCacheReader(home = homedir()) {
         stepCount,
         genCount: requestCount,
         rawGenCount,
+        trailingKeepaliveStartIdx,
+        trailingKeepaliveCount,
         lastGen,
         recentTransitions
       };
