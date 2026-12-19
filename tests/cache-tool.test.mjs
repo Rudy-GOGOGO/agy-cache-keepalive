@@ -592,6 +592,8 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
   const dir = mkdtempSync(join(tmpdir(), 'agy-cache-webui-'));
   const prevPort = process.env.SIDECAR_PORT;
   const prevToken = process.env.SIDECAR_TOKEN;
+  const prevAgyPort = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
+  const prevAgyToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   const store = createSettingsStore(dir);
   let close = null;
   try {
@@ -605,8 +607,10 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
       });
       s.on('error', reject);
     });
-    process.env.SIDECAR_PORT = String(port);
-    process.env.SIDECAR_TOKEN = 'test-secret-token';
+    delete process.env.SIDECAR_PORT;
+    delete process.env.SIDECAR_TOKEN;
+    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(port);
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = 'test-secret-token';
 
     const getPayload = () => ({
       version: '2.1.0',
@@ -643,6 +647,16 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
 
     const headers = { 'x-sidecar-token': 'test-secret-token', 'Content-Type': 'application/json' };
     const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 0. Static HTML shell & preload.js are accessible without token, inline script parses cleanly, while /api/state requires token.
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    const scriptMatch = htmlText.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, 'Expected inline script block in web-ui HTML');
+    assert.doesNotThrow(() => new Function(scriptMatch[1]));
+    assert.equal((await fetch(`${baseUrl}/api/state`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/state`, { headers })).status, 200);
 
     // 1. Update global to keepaliveEnabled: false.
     let res = await fetch(`${baseUrl}/api/settings`, {
@@ -685,6 +699,10 @@ test('web UI HTTP API handles scoped global and per-conversation settings and re
     else process.env.SIDECAR_PORT = prevPort;
     if (prevToken === undefined) delete process.env.SIDECAR_TOKEN;
     else process.env.SIDECAR_TOKEN = prevToken;
+    if (prevAgyPort === undefined) delete process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
+    else process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = prevAgyPort;
+    if (prevAgyToken === undefined) delete process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    else process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = prevAgyToken;
     rmSync(dir, { recursive: true, force: true });
   }
 });

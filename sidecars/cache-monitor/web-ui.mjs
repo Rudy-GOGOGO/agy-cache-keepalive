@@ -46,78 +46,105 @@ function renderHtml(version) {
   <script src="/preload.js"></script>
   <style>
     :root {
-      color-scheme: light dark;
-      --bg: #141518;
-      --card: #1c1e23;
-      --border: rgba(255,255,255,0.1);
-      --fg: #f2f4f8;
-      --muted: #9aa0ae;
-      --success: #10b981;
-      --warning: #f59e0b;
-      --error: #ef4444;
-      --accent: #10b981;
+      color-scheme: dark light;
+      --ka-bg: var(--background, #141518);
+      --ka-fg: var(--foreground, #f2f4f8);
+      --ka-card: var(--card, #1c1e23);
+      --ka-surface: var(--secondary, rgba(255, 255, 255, 0.06));
+      --ka-surface-hover: color-mix(in srgb, var(--ka-fg) 10%, transparent);
+      --ka-border: var(--border, rgba(255, 255, 255, 0.12));
+      --ka-muted: var(--muted-foreground, #9aa0ae);
+      --ka-success: var(--success, #10b981);
+      --ka-warning: var(--warning, #f59e0b);
+      --ka-error: var(--error, #ef4444);
+      --ka-accent: #10b981;
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #f6f7f9;
-        --card: #ffffff;
-        --border: rgba(15,23,42,0.1);
-        --fg: #111827;
-        --muted: #64748b;
+        --ka-bg: var(--background, #f6f7f9);
+        --ka-fg: var(--foreground, #111827);
+        --ka-card: var(--card, #ffffff);
+        --ka-surface: var(--secondary, rgba(15, 23, 42, 0.04));
+        --ka-border: var(--border, rgba(15, 23, 42, 0.12));
+        --ka-muted: var(--muted-foreground, #64748b);
       }
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      padding: 16px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 0;
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
       font-size: 13px;
-      background: var(--bg);
-      color: var(--fg);
+      background: var(--ka-bg);
+      color: var(--ka-fg);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 560px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .wrap {
+      max-width: 580px;
+      margin: 0 auto;
+      padding: 14px 14px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .wrap.is-global {
+      max-width: 920px;
+      padding: 18px 22px 28px;
+    }
+    .wrap.is-global .kpi-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
     .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .head h1 { margin: 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.14); color: var(--success); }
-    .badge.muted { background: rgba(148,163,184,0.15); color: var(--muted); }
-    .badge.warn { background: rgba(245,158,11,0.15); color: var(--warning); }
-    .badge.err { background: rgba(239,68,68,0.15); color: var(--error); }
-    .section-title { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .head h1 { margin: 0; font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; color: var(--ka-fg); }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--ka-success) 18%, transparent); color: var(--ka-success); font-weight: 500; }
+    .badge.muted { background: color-mix(in srgb, var(--ka-muted) 18%, transparent); color: var(--ka-muted); }
+    .badge.warn { background: color-mix(in srgb, var(--ka-warning) 18%, transparent); color: var(--ka-warning); }
+    .badge.err { background: color-mix(in srgb, var(--ka-error) 18%, transparent); color: var(--ka-error); }
+    .section-title { font-size: 11.5px; font-weight: 600; color: var(--ka-muted); letter-spacing: 0.02em; }
     .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 14px;
+      background: color-mix(in srgb, var(--ka-card) 92%, var(--ka-fg) 3%);
+      border: 1px solid var(--ka-border);
+      border-radius: 11px;
+      padding: 12px 13px;
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
     .card.is-scoped {
-      border-color: rgba(16,185,129,0.45);
+      border-color: color-mix(in srgb, var(--ka-success) 50%, transparent);
     }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .row.is-disabled { opacity: 0.55; }
     .meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-    .title { font-weight: 500; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .desc { font-size: 11.5px; color: var(--muted); }
-    .divider { height: 1px; background: var(--border); margin: 2px 0; }
+    .title { font-weight: 500; color: var(--ka-fg); display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .desc { font-size: 11.5px; color: var(--ka-muted); }
+    .divider { height: 1px; background: var(--ka-border); margin: 2px 0; }
     .ctrl-group { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
     select {
       padding: 5px 8px;
       border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--fg);
+      border: 1px solid var(--ka-border);
+      background: var(--ka-bg);
+      color: var(--ka-fg);
       font-size: 12px;
       max-width: 100%;
+      outline: none;
     }
-    select:disabled { cursor: not-allowed; }
+    select:focus {
+      border-color: color-mix(in srgb, var(--ka-success) 65%, transparent);
+    }
+    select option {
+      background: var(--ka-card);
+      color: var(--ka-fg);
+    }
+    select:disabled { cursor: not-allowed; opacity: 0.6; }
     .scope-select { width: 100%; }
     input[type="checkbox"] {
-      width: 17px;
-      height: 17px;
-      accent-color: var(--accent);
+      width: 16px;
+      height: 16px;
+      accent-color: var(--ka-accent);
       cursor: pointer;
     }
     .preview-row { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -127,8 +154,8 @@ function renderHtml(version) {
       gap: 5px;
       padding: 5px 10px;
       border-radius: 8px;
-      background: var(--bg);
-      border: 1px solid var(--border);
+      background: var(--ka-surface);
+      border: 1px solid var(--ka-border);
       font-variant-numeric: tabular-nums;
       font-size: 12.5px;
       font-weight: 500;
@@ -136,8 +163,8 @@ function renderHtml(version) {
     .model-item, .conv-item {
       padding: 8px 10px;
       border-radius: 8px;
-      background: var(--bg);
-      border: 1px solid var(--border);
+      background: var(--ka-surface);
+      border: 1px solid var(--ka-border);
       display: flex;
       flex-direction: column;
       gap: 5px;
@@ -145,45 +172,46 @@ function renderHtml(version) {
       font-variant-numeric: tabular-nums;
     }
     .conv-item.is-selected {
-      border-color: rgba(16,185,129,0.55);
+      border-color: color-mix(in srgb, var(--ka-success) 55%, transparent);
     }
     .conv-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .btn {
       padding: 5px 10px;
       border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--fg);
+      border: 1px solid var(--ka-border);
+      background: var(--ka-surface);
+      color: var(--ka-fg);
       font-size: 12px;
       cursor: pointer;
       white-space: nowrap;
+      transition: background-color 120ms ease, border-color 120ms ease;
     }
     .btn.sm { padding: 3px 8px; font-size: 11px; }
     .btn.primary {
-      border-color: rgba(16,185,129,0.45);
-      color: var(--success);
-      background: rgba(16,185,129,0.1);
+      border-color: color-mix(in srgb, var(--ka-success) 48%, transparent);
+      color: var(--ka-success);
+      background: color-mix(in srgb, var(--ka-success) 14%, transparent);
     }
-    .btn:hover { opacity: 0.9; }
+    .btn:hover { background: var(--ka-surface-hover); }
     .ov-tag {
       font-size: 10px;
       padding: 1px 5px;
       border-radius: 999px;
-      background: rgba(16,185,129,0.16);
-      color: var(--success);
+      background: color-mix(in srgb, var(--ka-success) 18%, transparent);
+      color: var(--ka-success);
       font-weight: 500;
     }
     .field-reset {
-      border: 1px solid var(--border);
+      border: 1px solid var(--ka-border);
       background: transparent;
-      color: var(--muted);
+      color: var(--ka-muted);
       font-size: 11px;
       line-height: 1;
       padding: 3px 5px;
       border-radius: 5px;
       cursor: pointer;
     }
-    .field-reset:hover { color: var(--fg); border-color: var(--muted); }
+    .field-reset:hover { color: var(--ka-fg); border-color: var(--ka-muted); }
     .scope-banner {
       display: flex;
       align-items: center;
@@ -191,24 +219,25 @@ function renderHtml(version) {
       gap: 8px;
       padding: 7px 10px;
       border-radius: 8px;
-      background: rgba(16,185,129,0.1);
-      border: 1px solid rgba(16,185,129,0.3);
+      background: color-mix(in srgb, var(--ka-success) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--ka-success) 35%, transparent);
+      color: var(--ka-fg);
       font-size: 11.5px;
     }
-    .status-line { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+    .status-line { font-size: 11.5px; color: var(--ka-muted); display: flex; justify-content: space-between; gap: 8px; }
     .kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .kpi-box {
-      padding: 7px 9px;
+      padding: 8px 10px;
       border-radius: 8px;
-      background: var(--bg);
-      border: 1px solid var(--border);
+      background: var(--ka-surface);
+      border: 1px solid var(--ka-border);
       display: flex;
       flex-direction: column;
       gap: 2px;
       font-variant-numeric: tabular-nums;
     }
-    .kpi-label { font-size: 10.5px; color: var(--muted); }
-    .kpi-val { font-size: 13.5px; font-weight: 600; }
+    .kpi-label { font-size: 10.5px; color: var(--ka-muted); }
+    .kpi-val { font-size: 13.5px; font-weight: 600; color: var(--ka-fg); }
     .probe-ledger {
       max-height: 280px;
       overflow-y: auto;
@@ -217,26 +246,53 @@ function renderHtml(version) {
       gap: 6px;
     }
     .probe-item {
-      padding: 7px 9px;
+      padding: 8px 10px;
       border-radius: 8px;
-      background: var(--bg);
-      border: 1px solid var(--border);
+      background: var(--ka-surface);
+      border: 1px solid var(--ka-border);
       display: flex;
       flex-direction: column;
       gap: 3px;
       font-size: 11.5px;
       font-variant-numeric: tabular-nums;
     }
-    .probe-cost { font-weight: 600; white-space: nowrap; }
-    .probe-cost.is-miss { color: var(--warning); }
-    .probe-cost.is-error { color: var(--error); }
+    .probe-cost { font-weight: 600; white-space: nowrap; color: var(--ka-fg); }
+    .probe-cost.is-miss { color: var(--ka-warning); }
+    .probe-cost.is-error { color: var(--ka-error); }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="wrap" id="appWrap">
     <div class="head">
-      <h1>缓存保活与倒计时 <span class="badge">v${version}</span></h1>
+      <h1><span id="pageTitle">缓存保活与倒计时</span> <span class="badge">v${version}</span></h1>
       <button id="resetBtn" class="btn" type="button">恢复全局默认</button>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="section-title">全局保活总览与代价账本（跨全部对话）</span>
+        <span class="conv-actions">
+          <span id="ledgerBadge" class="badge muted">0 条记录</span>
+          <button id="refreshTelemetryBtn" class="btn sm" type="button">刷新</button>
+        </span>
+      </div>
+      <div id="ledgerKpis" class="kpi-grid"></div>
+      <div id="probeLedgerList" class="probe-ledger"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="section-title" id="convListTitle">全部活跃与已配置对话（近 6 小时）</span>
+        <button id="clearAllConvsBtn" class="btn sm" type="button" style="display:none;">清空全部单对话配置</button>
+      </div>
+      <div id="convList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="section-title">按模型自适应学习状态（跨对话共享）</span>
+      </div>
+      <div id="telemetryList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
 
     <div class="card" id="scopeCard">
@@ -253,14 +309,6 @@ function renderHtml(version) {
         </span>
       </div>
       <div id="globalHint" class="desc">保活与 TTL 策略支持按单对话覆盖（例如全局关闭保活时，可只为重点长对话单独开启）；界面外观偏好始终全局生效。</div>
-    </div>
-
-    <div class="card">
-      <div class="row">
-        <span class="section-title">单对话保活与独立配置</span>
-        <button id="clearAllConvsBtn" class="btn sm" type="button" style="display:none;">清空全部单对话配置</button>
-      </div>
-      <div id="convList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
 
     <div class="card" id="kaCard">
@@ -374,23 +422,6 @@ function renderHtml(version) {
 
     <div class="card">
       <div class="row">
-        <span class="section-title">自适应学习状态（按模型分桶，跨对话共享）</span>
-        <button id="refreshTelemetryBtn" class="btn sm" type="button">刷新</button>
-      </div>
-      <div id="telemetryList" style="display:flex;flex-direction:column;gap:8px;"></div>
-    </div>
-
-    <div class="card">
-      <div class="row">
-        <span class="section-title">保活触发流水与代价账本</span>
-        <span id="ledgerBadge" class="badge muted">0 条记录</span>
-      </div>
-      <div id="ledgerKpis" class="kpi-grid"></div>
-      <div id="probeLedgerList" class="probe-ledger"></div>
-    </div>
-
-    <div class="card">
-      <div class="row">
         <span class="section-title">底栏外观与显示偏好</span>
         <span class="badge muted">全局生效</span>
       </div>
@@ -454,9 +485,40 @@ function renderHtml(version) {
 
   <script>
     (() => {
+      function syncColorScheme() {
+        try {
+          const bg = getComputedStyle(document.body).backgroundColor || '';
+          const m = bg.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/);
+          if (!m) return;
+          const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+          document.documentElement.style.colorScheme = lum < 0.5 ? 'dark' : 'light';
+        } catch {}
+      }
+      window.addEventListener('message', e => {
+        if (e?.data?.type === 'theme-change') setTimeout(syncColorScheme, 0);
+      });
+      syncColorScheme();
+
       const GLOBAL_SCOPE = '__global__';
-      const token = new URLSearchParams(location.search).get('token') || '';
+      const injectedCfg = (typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' && window.__ANTIGRAVITY_SIDECAR_CONFIG__) ? window.__ANTIGRAVITY_SIDECAR_CONFIG__ : null;
+      const rawSearch = (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__) ? window.__ANTIGRAVITY_SIDECAR_SEARCH__ : (location.search || '');
+      const searchParams = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch : ('?' + rawSearch));
+      const isGlobalMode = searchParams.get('mode') === 'global';
+      if (isGlobalMode) {
+        document.getElementById('appWrap')?.classList.add('is-global');
+        const pt = document.getElementById('pageTitle');
+        if (pt) pt.textContent = '缓存保活全局总览';
+      }
+      const token = (injectedCfg && typeof injectedCfg.token === 'string' && injectedCfg.token)
+        || searchParams.get('token')
+        || '';
       const headers = token ? { 'x-sidecar-token': token, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+      const apiFetch = (url, opts = {}) => {
+        if (window.sidecar && typeof window.sidecar.fetch === 'function') {
+          return window.sidecar.fetch(url, opts);
+        }
+        return fetch(url, opts);
+      };
       const FIELD_LABELS = {
         keepaliveEnabled: '主动保活',
         keepaliveAdaptive: '自适应',
@@ -554,9 +616,9 @@ function renderHtml(version) {
         const ttl = policy.ttlSec || 540;
         const warn = policy.warnSec || 0;
         const items = [
-          { label: g.labelMode === 'status' ? '缓存有效' : g.labelMode === 'both' ? '有效 ' + fmt(Math.max(10, ttl - 45)) : fmt(Math.max(10, ttl - 45)), color: g.mutedColor ? 'var(--muted)' : 'var(--success)' },
-          ...(warn > 0 ? [{ label: g.labelMode === 'status' ? '即将过期' : g.labelMode === 'both' ? '将过期 ' + fmt(Math.max(5, Math.min(warn, ttl - 1))) : fmt(Math.max(5, Math.min(warn, ttl - 1))), color: g.mutedColor ? 'var(--muted)' : 'var(--warning)' }] : []),
-          { label: '过期', color: g.mutedColor ? 'var(--muted)' : 'var(--error)' }
+          { label: g.labelMode === 'status' ? '缓存有效' : g.labelMode === 'both' ? '有效 ' + fmt(Math.max(10, ttl - 45)) : fmt(Math.max(10, ttl - 45)), color: g.mutedColor ? 'var(--ka-muted)' : 'var(--ka-success)' },
+          ...(warn > 0 ? [{ label: g.labelMode === 'status' ? '即将过期' : g.labelMode === 'both' ? '将过期 ' + fmt(Math.max(5, Math.min(warn, ttl - 1))) : fmt(Math.max(5, Math.min(warn, ttl - 1))), color: g.mutedColor ? 'var(--ka-muted)' : 'var(--ka-warning)' }] : []),
+          { label: '过期', color: g.mutedColor ? 'var(--ka-muted)' : 'var(--ka-error)' }
         ];
         for (const it of items) {
           const pill = document.createElement('span');
@@ -626,6 +688,8 @@ function renderHtml(version) {
         const convs = Array.isArray(data.conversations) ? data.conversations : [];
         const hasAnyOverride = convs.some(c => c.hasOverrides);
         document.getElementById('clearAllConvsBtn').style.display = hasAnyOverride ? '' : 'none';
+        const titleEl = document.getElementById('convListTitle');
+        if (titleEl) titleEl.textContent = '全部活跃与已配置对话（' + convs.length + ' 个）';
 
         if (!convs.length) {
           const empty = document.createElement('div');
@@ -692,7 +756,7 @@ function renderHtml(version) {
           if (kaView?.lastError) {
             const errSub = document.createElement('div');
             errSub.className = 'desc';
-            errSub.style.color = 'var(--error)';
+            errSub.style.color = 'var(--ka-error)';
             errSub.textContent = '最近保活失败：' + kaView.lastError;
             left.appendChild(errSub);
           }
@@ -705,7 +769,7 @@ function renderHtml(version) {
           kaLabel.style.alignItems = 'center';
           kaLabel.style.gap = '4px';
           kaLabel.style.fontSize = '11px';
-          kaLabel.style.color = c.effective.keepaliveEnabled ? 'var(--success)' : 'var(--muted)';
+          kaLabel.style.color = c.effective.keepaliveEnabled ? 'var(--ka-success)' : 'var(--ka-muted)';
           kaLabel.title = '快捷开关该对话的主动保活';
           const kaCb = document.createElement('input');
           kaCb.type = 'checkbox';
@@ -799,7 +863,7 @@ function renderHtml(version) {
           const name = document.createElement('strong');
           name.textContent = m.modelName || m.modelKey;
           const rate = document.createElement('span');
-          rate.style.color = m.breakerActive ? 'var(--error)' : 'var(--success)';
+          rate.style.color = m.breakerActive ? 'var(--ka-error)' : 'var(--ka-success)';
           rate.textContent = m.breakerActive ? '已熔断保护' : (m.recentHitRatePct != null ? ('近20次命中 ' + m.recentHitRatePct + '%') : '学习中');
           top.append(name, rate);
 
@@ -835,7 +899,7 @@ function renderHtml(version) {
             const errRow = document.createElement('div');
             errRow.className = 'row';
             const reason = document.createElement('span');
-            reason.style.color = 'var(--error)';
+            reason.style.color = 'var(--ka-error)';
             reason.style.fontSize = '11px';
             reason.textContent = m.breakerReason || '连续未命中触发熔断';
             const btn = document.createElement('button');
@@ -874,22 +938,22 @@ function renderHtml(version) {
           {
             label: '已记录探针（中 / 失 / 错）',
             val: probes.length + ' 次（' + recentHit + ' / ' + recentMiss + ' / ' + recentErr + '）',
-            color: recentMiss > 0 || recentErr > 0 ? 'var(--warning)' : 'var(--success)'
+            color: recentMiss > 0 || recentErr > 0 ? 'var(--ka-warning)' : 'var(--ka-success)'
           },
           {
             label: '保活累计投入',
             val: fmtMoney(displayCostUsd),
-            color: displayCostUsd > 0 ? 'var(--warning)' : ''
+            color: displayCostUsd > 0 ? 'var(--ka-warning)' : ''
           },
           {
             label: '保活挽救已省（超 TTL 回归）',
             val: fmtMoney(kaSavedUsd) + '（' + kaRescues + ' 次）',
-            color: kaSavedUsd > 0 ? 'var(--success)' : ''
+            color: kaSavedUsd > 0 ? 'var(--ka-success)' : ''
           },
           {
             label: '保活净收益（挽救 − 投入）',
             val: fmtSignedMoney(kaNetUsd),
-            color: kaNetUsd > 0 ? 'var(--success)' : (kaNetUsd < 0 ? 'var(--warning)' : '')
+            color: kaNetUsd > 0 ? 'var(--ka-success)' : (kaNetUsd < 0 ? 'var(--ka-warning)' : '')
           }
         ];
         for (const k of kpiItems) {
@@ -954,7 +1018,7 @@ function renderHtml(version) {
           const detail = document.createElement('div');
           detail.className = 'desc';
           if (ev.status === 'error') {
-            detail.style.color = 'var(--error)';
+            detail.style.color = 'var(--ka-error)';
             detail.textContent = fmtTime(ev.ts) + ' · 间隔 ' + fmt(ev.gapSec || 0) + ' · ' + (ev.error || '探针执行失败');
           } else {
             const revertTxt = ev.reverted === false ? '未回滚（并发消息）' : '已静默回滚';
@@ -1019,7 +1083,7 @@ function renderHtml(version) {
           const ae = document.activeElement;
           if (ae && (ae.tagName === 'SELECT' || ae.tagName === 'INPUT')) return;
         }
-        const res = await fetch('/api/state', { headers });
+        const res = await apiFetch('/api/state', { headers });
         if (!res.ok) return;
         applyState(await res.json());
       }
@@ -1032,7 +1096,7 @@ function renderHtml(version) {
         const body = scope === 'conversation'
           ? { scope: 'conversation', conversationId, patch: patchObj }
           : { scope: 'global', patch: patchObj };
-        const res = await fetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(body) });
+        const res = await apiFetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(body) });
         if (res.ok) {
           applyState(await res.json());
           hint.textContent = scope === 'conversation' ? '已对单对话生效' : '已对全局生效';
@@ -1045,7 +1109,7 @@ function renderHtml(version) {
       async function sendReset(scope, conversationId = '') {
         const hint = document.getElementById('saveHint');
         hint.textContent = '重置中…';
-        const res = await fetch('/api/reset', {
+        const res = await apiFetch('/api/reset', {
           method: 'POST',
           headers,
           body: JSON.stringify({ scope, conversationId })
@@ -1060,7 +1124,7 @@ function renderHtml(version) {
       }
 
       async function resetBreaker(modelKey) {
-        const res = await fetch('/api/keepalive/reset-breaker', { method: 'POST', headers, body: JSON.stringify({ modelKey }) });
+        const res = await apiFetch('/api/keepalive/reset-breaker', { method: 'POST', headers, body: JSON.stringify({ modelKey }) });
         if (res.ok) applyState(await res.json());
       }
 
@@ -1113,15 +1177,16 @@ function renderHtml(version) {
 </html>`;
 }
 
-export function startWebUi({ version = '2.3.0', getPayload, onSetSettings, onResetSettings, onResetBreaker } = {}) {
-  const token = String(process.env.SIDECAR_TOKEN || '');
-  const port = Number(process.env.SIDECAR_PORT || 0);
+export function startWebUi({ version = '2.4.0', getPayload, onSetSettings, onResetSettings, onResetBreaker, onLog = () => {} } = {}) {
+  const token = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || process.env.SIDECAR_TOKEN || '');
+  const port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.SIDECAR_PORT || 0);
   const preloadJs = findPreloadJs();
 
   const isAuthorized = req => {
     if (!token) return true;
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const candidate = String(req.headers['x-sidecar-token'] || url.searchParams.get('token') || '');
+    const rawHeader = req.headers['x-sidecar-token'];
+    const candidate = String((Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) || url.searchParams.get('token') || '');
     const a = Buffer.from(candidate);
     const b = Buffer.from(token);
     return a.length === b.length && timingSafeEqual(a, b);
@@ -1139,14 +1204,14 @@ export function startWebUi({ version = '2.3.0', getPayload, onSetSettings, onRes
       res.end(preloadJs);
       return;
     }
-    if (!isAuthorized(req)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
-      return;
-    }
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(renderHtml(version));
+      return;
+    }
+    if (!isAuthorized(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/state') {
@@ -1197,6 +1262,8 @@ export function startWebUi({ version = '2.3.0', getPayload, onSetSettings, onRes
   return new Promise((resolve, reject) => {
     server.on('error', reject);
     server.listen(port, '127.0.0.1', () => {
+      const boundPort = server.address()?.port;
+      onLog(`web-ui listening on 127.0.0.1:${boundPort}`);
       resolve(() => new Promise(r => server.close(() => r())));
     });
   });

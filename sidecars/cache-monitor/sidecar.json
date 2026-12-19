@@ -4,7 +4,7 @@
     "main.mjs"
   ],
   "env": {
-    "AGY_CACHE_TOOL_VERSION": "2.3.0",
+    "AGY_CACHE_TOOL_VERSION": "2.4.0",
     "NODE_USE_ENV_PROXY": "0"
   },
   "restart_policy": "always",
@@ -20,6 +20,11 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Cache Keep-Alive"
+      },
+      {
+        "path": "/?mode=global",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_GLOBAL",
         "title": "Cache Keep-Alive"
       }
     ]

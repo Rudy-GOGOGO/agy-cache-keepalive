@@ -222,10 +222,7 @@ export function startCdpHost({ version = '2.3.0', settingsStore, sessionReader, 
         node = node.return;
       }
       const summaries = store?.getState?.()?.trajectorySummaries?.summaries || {};
-      const want = new Set(${JSON.stringify(extraIds)});
-      if (focusedConvId) want.add(focusedConvId);
-      for (const cid of want) {
-        const s = summaries[cid];
+      for (const [cid, s] of Object.entries(summaries)) {
         const t = typeof s?.summary === 'string' && s.summary.trim()
           ? s.summary.trim()
           : (typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : '');

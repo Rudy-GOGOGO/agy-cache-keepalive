@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -334,5 +334,28 @@ export function createSessionCacheReader(home = homedir()) {
     }
   }
 
-  return { readConversation };
+  function listRecentConversationIds(limit = 12, maxAgeMs = 6 * 60 * 60 * 1000, nowMs = Date.now()) {
+    try {
+      if (!existsSync(convDir)) return [];
+      const cutoff = nowMs - Math.max(60_000, Number(maxAgeMs) || 0);
+      const items = [];
+      for (const name of readdirSync(convDir)) {
+        if (!name.endsWith('.db')) continue;
+        const cid = name.slice(0, -3);
+        if (!VALID_ID_RE.test(cid)) continue;
+        try {
+          const st = statSync(join(convDir, name));
+          if (st.mtimeMs >= cutoff) {
+            items.push({ conversationId: cid, mtimeMs: Math.round(st.mtimeMs) });
+          }
+        } catch {}
+      }
+      items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return items.slice(0, Math.max(1, limit));
+    } catch {
+      return [];
+    }
+  }
+
+  return { readConversation, listRecentConversationIds };
 }

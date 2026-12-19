@@ -4,7 +4,7 @@ import { createKeepAliveEngine } from './keepalive.mjs';
 import { startCdpHost } from './cdp-host.mjs';
 import { startWebUi } from './web-ui.mjs';
 
-const version = process.env.AGY_CACHE_TOOL_VERSION || '2.3.0';
+const version = process.env.AGY_CACHE_TOOL_VERSION || '2.4.0';
 const log = msg => console.log(`[${new Date().toISOString()}] [cache-tool] ${msg}`);
 const settingsStore = createSettingsStore();
 const sessionReader = createSessionCacheReader();
@@ -18,10 +18,11 @@ const cdpHost = startCdpHost({
   onStatus: log
 });
 
-function buildConversationsPayload() {
+function buildConversationsPayload(recentProbes = []) {
   const focusedList = cdpHost.getFocusedConversations();
   const focusedSet = new Set(focusedList.map(item => item.conversationId));
   const overridesList = settingsStore.listConversationOverrides();
+  const recentDiskList = sessionReader.listRecentConversationIds(12, 6 * 60 * 60 * 1000);
   const orderedIds = [];
   const seen = new Set();
 
@@ -35,6 +36,18 @@ function buildConversationsPayload() {
     if (!seen.has(item.conversationId)) {
       seen.add(item.conversationId);
       orderedIds.push({ conversationId: item.conversationId, updatedAt: item.updatedAt || 0 });
+    }
+  }
+  for (const ev of recentProbes) {
+    if (ev?.conversationId && !seen.has(ev.conversationId)) {
+      seen.add(ev.conversationId);
+      orderedIds.push({ conversationId: ev.conversationId, updatedAt: ev.ts || 0 });
+    }
+  }
+  for (const item of recentDiskList) {
+    if (!seen.has(item.conversationId)) {
+      seen.add(item.conversationId);
+      orderedIds.push({ conversationId: item.conversationId, updatedAt: item.mtimeMs || 0 });
     }
   }
 
@@ -88,7 +101,7 @@ const closeWebUi = await startWebUi({
       settings: globalSettings,
       globalSettings,
       conversationOverrides: settingsStore.getAllConversationOverrides(),
-      conversations: buildConversationsPayload(),
+      conversations: buildConversationsPayload(keepaliveSummary.recentProbes),
       health: cdpHost.health(),
       keepaliveSummary
     };
@@ -130,8 +143,12 @@ const closeWebUi = await startWebUi({
     keepaliveEngine.resetBreaker(modelKey || '');
     cdpHost.broadcastRefresh();
     return keepaliveEngine.getSummary();
-  }
-}).catch(() => async () => {});
+  },
+  onLog: log
+}).catch(err => {
+  log(`web-ui failed to start: ${err?.message || err}`);
+  return async () => {};
+});
 
 let closing = false;
 for (const sig of ['SIGINT', 'SIGTERM']) {

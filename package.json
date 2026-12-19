@@ -1,6 +1,6 @@
 {
   "name": "agy-cache-keepalive",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "type": "module",
   "private": false,
   "description": "Standalone adaptive prompt-cache keep-alive engine and countdown timer for Antigravity 2.0",
