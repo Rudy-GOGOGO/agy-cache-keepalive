@@ -7,6 +7,8 @@ import { readDisplayPrefs } from './session-cache.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BINDING_NAME = '__agyCacheToolHost';
+const RECENT_CONV_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
+const MAX_BACKGROUND_CANDIDATES = 12;
 
 function antigravityUserDataDir(home = homedir()) {
   if (process.env.ANTIGRAVITY_USER_DATA_DIR) return process.env.ANTIGRAVITY_USER_DATA_DIR;
@@ -29,14 +31,18 @@ function readCdpPort(home = homedir()) {
   }
 }
 
-function isHubTarget(target) {
+const HUB_TITLE_RE = /(?:(?:^| - |\(\d+\) )Antigravity(?:\s*(?:\([^)]+\)|\[[^\]]+\]))?|(?:\s|^)(?:\((?:SSH|WSL):\s*[^)]+\)|\[(?:SSH|WSL):\s*[^\]]+\]))$/;
+const HUB_PATH_RE = /^\/(?:c|conversation|conversations)\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}(?:\/|$)|^\/(?:powertools|customizations|automations)(?:\/|$)/;
+const AUTH_SCREEN_PATH_RE = /^\/(?:onboarding|login|signin|welcome)(?:\/|$)/;
+
+export function isHubTarget(target) {
   if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
   let url;
   try { url = new URL(target.url || ''); } catch { return false; }
   if (!['http:', 'https:'].includes(url.protocol)) return false;
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return false;
   if (/^\/swarm\b/i.test(url.pathname)) return false;
-  return true;
+  return HUB_TITLE_RE.test(target.title || '') || HUB_PATH_RE.test(url.pathname) || AUTH_SCREEN_PATH_RE.test(url.pathname);
 }
 
 function createCdpConnection(wsUrl, onBindingCalled, onClose) {
@@ -115,24 +121,49 @@ function createCdpConnection(wsUrl, onBindingCalled, onClose) {
   });
 }
 
-export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, keepaliveEngine, home = homedir(), onStatus } = {}) {
+export function startCdpHost({ version = '2.3.0', settingsStore, sessionReader, keepaliveEngine, home = homedir(), onStatus } = {}) {
   const uiCode = readFileSync(join(__dirname, 'inject-ui.js'), 'utf8');
   const bundleHash = createHash('sha256').update(`${version}\n${uiCode}`).digest('hex').slice(0, 12);
   const clients = new Map();
+  const knownTitles = new Map();
+  const recentWarmConvs = new Map();
   let stopped = false;
   let polling = false;
   let scheduling = false;
   let lastPort = null;
   let lastError = '';
 
+  const rememberTitle = (convId, title) => {
+    const cid = String(convId || '').trim();
+    const t = String(title || '').trim();
+    if (!cid || !t) return;
+    knownTitles.set(cid, t);
+    if (knownTitles.size > 300) {
+      knownTitles.delete(knownTitles.keys().next().value);
+    }
+  };
+
+  const trackActiveConv = (convId, nowMs = Date.now()) => {
+    const cid = String(convId || '').trim();
+    if (!cid) return;
+    recentWarmConvs.set(cid, nowMs);
+    if (recentWarmConvs.size > 48) {
+      const oldest = [...recentWarmConvs.entries()].sort((a, b) => a[1] - b[1])[0];
+      if (oldest) recentWarmConvs.delete(oldest[0]);
+    }
+  };
+
   const buildInjectionSource = origin => {
-    const initialSettings = settingsStore.get();
+    const globalSettings = settingsStore.get();
+    const conversationOverrides = settingsStore.getAllConversationOverrides();
     const prefs = readDisplayPrefs(home);
     return `if (location.origin === ${JSON.stringify(origin)} && window === window.top && (globalThis.__agyCacheTool?.version !== ${JSON.stringify(version)} || globalThis.__agyCacheTool?.bundleHash !== ${JSON.stringify(bundleHash)})) {
   globalThis.__agyCacheToolBoot = {
     version: ${JSON.stringify(version)},
     bundleHash: ${JSON.stringify(bundleHash)},
-    settings: ${JSON.stringify(initialSettings)},
+    settings: ${JSON.stringify(globalSettings)},
+    globalSettings: ${JSON.stringify(globalSettings)},
+    conversationOverrides: ${JSON.stringify(conversationOverrides)},
     prefs: ${JSON.stringify(prefs)}
   };
   ${uiCode}
@@ -147,9 +178,18 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
     } catch {}
   }
 
-  async function broadcastSettings(nextSettings) {
+  async function broadcastSettings(nextGlobalSettings = null) {
+    const globalSettings = nextGlobalSettings || settingsStore.get();
+    const conversationOverrides = settingsStore.getAllConversationOverrides();
     const prefs = readDisplayPrefs(home);
-    const expr = `globalThis.__agyCacheToolSync?.(${JSON.stringify({ settings: nextSettings, prefs, forceRefresh: true })})`;
+    const expr = `globalThis.__agyCacheToolSync?.(${JSON.stringify({
+      settings: globalSettings,
+      globalSettings,
+      conversationOverrides,
+      prefs,
+      settingsChanged: true,
+      forceRefresh: true
+    })})`;
     for (const client of clients.values()) {
       client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
     }
@@ -162,6 +202,49 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
     }
   }
 
+  async function broadcastProbeState(convId, active) {
+    const expr = `globalThis.__agyCacheToolProbeState?.(${JSON.stringify({ convId, active })})`;
+    await Promise.all(
+      [...clients.values()].map(client => client.send('Runtime.evaluate', { expression: expr }, 3000).catch(() => {}))
+    );
+  }
+
+  async function inspectWindowConversations(client, extraIds = []) {
+    const expr = `(() => {
+      const m = location.pathname.match(/^\\/(?:c|conversation|conversations)\\/([a-zA-Z0-9_-]+)/);
+      const focusedConvId = m ? m[1] : '';
+      const titles = {};
+      const el = document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]') || document.querySelector('#root')?.firstElementChild;
+      const fKey = el && Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+      let node = el?.[fKey], store = null;
+      while (node) {
+        if (node.tag === 10 && typeof node.memoizedProps?.value?.store?.getState === 'function') { store = node.memoizedProps.value.store; break; }
+        node = node.return;
+      }
+      const summaries = store?.getState?.()?.trajectorySummaries?.summaries || {};
+      const want = new Set(${JSON.stringify(extraIds)});
+      if (focusedConvId) want.add(focusedConvId);
+      for (const cid of want) {
+        const s = summaries[cid];
+        const t = typeof s?.summary === 'string' && s.summary.trim()
+          ? s.summary.trim()
+          : (typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : '');
+        if (t) titles[cid] = t;
+      }
+      return { focusedConvId, titles };
+    })()`;
+    const r = await client.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 4000);
+    return r?.result?.value || { focusedConvId: '', titles: {} };
+  }
+
+  async function readFocusedConvId(client) {
+    const r = await client.send('Runtime.evaluate', {
+      expression: `(location.pathname.match(/^\\/(?:c|conversation|conversations)\\/([a-zA-Z0-9_-]+)/) || [])[1] || ''`,
+      returnByValue: true
+    }, 3000);
+    return String(r?.result?.value || '').trim();
+  }
+
   async function handleBinding(client, rawPayload) {
     let req;
     try { req = JSON.parse(rawPayload); } catch { return; }
@@ -169,41 +252,101 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
     if (!id || !method) return;
     try {
       if (method === 'state') {
-        const settings = settingsStore.get();
-        const rawSnap = params.conversationId ? sessionReader.readConversation(params.conversationId) : null;
+        const cid = String(params.conversationId || '').trim();
+        if (cid) {
+          client.focusedConvId = cid;
+          trackActiveConv(cid);
+          if (params.title) rememberTitle(cid, params.title);
+        }
+        const st = settingsStore.getState(cid);
+        const rawSnap = cid ? sessionReader.readConversation(cid) : null;
         const snapshot = rawSnap && keepaliveEngine
-          ? keepaliveEngine.augmentSnapshot(rawSnap, settings)
+          ? keepaliveEngine.augmentSnapshot(rawSnap, st.effective, null, Date.now(), st.overrides)
           : rawSnap;
         await replyToClient(client, id, {
           ok: true,
           snapshot,
-          settings,
+          settings: st.global,
+          globalSettings: st.global,
+          convOverrides: st.overrides,
+          effectiveSettings: st.effective,
+          conversationOverrides: st.conversationOverrides,
           prefs: readDisplayPrefs(home)
         });
       } else if (method === 'settings.set') {
-        const next = settingsStore.set(params.patch || {});
-        await replyToClient(client, id, { ok: true, settings: next });
-        await broadcastSettings(next);
+        const scope = params.scope === 'global'
+          ? 'global'
+          : (params.scope === 'conversation' || params.conversationId ? 'conversation' : 'global');
+        const cid = String(params.conversationId || '').trim();
+        let st;
+        if (scope === 'conversation') {
+          if (!cid) {
+            await replyToClient(client, id, { ok: false, error: 'Missing conversationId' });
+            return;
+          }
+          st = settingsStore.setConversation(cid, params.patch || {});
+        } else {
+          settingsStore.set(params.patch || {});
+          st = settingsStore.getState(cid);
+        }
+        await replyToClient(client, id, {
+          ok: true,
+          settings: st.global,
+          globalSettings: st.global,
+          convOverrides: st.overrides,
+          effectiveSettings: st.effective,
+          conversationOverrides: st.conversationOverrides
+        });
+        await broadcastSettings(st.global);
       } else if (method === 'settings.reset') {
-        const next = settingsStore.reset();
-        await replyToClient(client, id, { ok: true, settings: next });
-        await broadcastSettings(next);
+        const scope = params.scope === 'conversation'
+          ? 'conversation'
+          : (params.scope === 'all_conversations' ? 'all_conversations' : 'global');
+        const cid = String(params.conversationId || '').trim();
+        let st;
+        if (scope === 'conversation') {
+          if (!cid) {
+            await replyToClient(client, id, { ok: false, error: 'Missing conversationId' });
+            return;
+          }
+          st = settingsStore.resetConversation(cid);
+        } else if (scope === 'all_conversations') {
+          settingsStore.resetAllConversations();
+          st = settingsStore.getState(cid);
+        } else {
+          settingsStore.reset();
+          st = settingsStore.getState(cid);
+        }
+        await replyToClient(client, id, {
+          ok: true,
+          settings: st.global,
+          globalSettings: st.global,
+          convOverrides: st.overrides,
+          effectiveSettings: st.effective,
+          conversationOverrides: st.conversationOverrides
+        });
+        await broadcastSettings(st.global);
       } else if (method === 'keepalive.trigger') {
-        if (!keepaliveEngine || !params.conversationId) {
+        const cid = String(params.conversationId || '').trim();
+        if (!keepaliveEngine || !cid) {
           await replyToClient(client, id, { ok: false, error: 'Missing conversationId' });
           return;
         }
-        const settings = settingsStore.get();
+        const st = settingsStore.getState(cid);
         const result = await keepaliveEngine.executeProbe({
           client,
-          convId: params.conversationId,
+          convId: cid,
           sessionReader,
-          settings,
+          settings: st.effective,
+          convOverrides: st.overrides,
           manual: true,
-          onBroadcast: broadcastRefresh
+          onBroadcast: broadcastRefresh,
+          onProbeState: broadcastProbeState
         });
-        const rawSnap = sessionReader.readConversation(params.conversationId, { bypassCache: true });
-        const snapshot = rawSnap ? keepaliveEngine.augmentSnapshot(rawSnap, settings) : null;
+        const rawSnap = sessionReader.readConversation(cid, { bypassCache: true });
+        const snapshot = rawSnap
+          ? keepaliveEngine.augmentSnapshot(rawSnap, st.effective, null, Date.now(), st.overrides)
+          : null;
         await replyToClient(client, id, { ...result, snapshot });
       } else if (method === 'keepalive.resetBreaker') {
         keepaliveEngine?.resetBreaker(params.modelKey || '');
@@ -225,7 +368,7 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
       payload => { if (clientRef) void handleBinding(clientRef, payload); },
       () => { if (clients.get(target.id) === clientRef) clients.delete(target.id); }
     );
-    clientRef = { id: target.id, origin, endpoint: target.webSocketDebuggerUrl, scriptId: null, ...conn };
+    clientRef = { id: target.id, origin, endpoint: target.webSocketDebuggerUrl, scriptId: null, focusedConvId: '', ...conn };
     clients.set(target.id, clientRef);
 
     await clientRef.send('Runtime.enable');
@@ -259,6 +402,7 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
 
       const hubs = targets.filter(isHubTarget);
       const activeIds = new Set(hubs.map(t => t.id));
+      const overrideIds = settingsStore.listConversationOverrides().slice(0, 40).map(item => item.conversationId);
 
       for (const target of hubs) {
         let client = clients.get(target.id);
@@ -271,6 +415,7 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
           }
           if (!client) {
             await attach(target);
+            client = clients.get(target.id);
           } else {
             const check = await client.send('Runtime.evaluate', {
               expression: `location.origin===${JSON.stringify(origin)} ? (!globalThis.__agyCacheTool || globalThis.__agyCacheTool.bundleHash!==${JSON.stringify(bundleHash)}) : false`,
@@ -278,6 +423,17 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
             });
             if (check?.result?.value === true) {
               await client.send('Runtime.evaluate', { expression: buildInjectionSource(origin) });
+            }
+          }
+          if (client) {
+            const info = await inspectWindowConversations(client, overrideIds).catch(() => null);
+            if (info) {
+              const focused = String(info.focusedConvId || '').trim();
+              client.focusedConvId = focused;
+              if (focused) trackActiveConv(focused);
+              for (const [cid, title] of Object.entries(info.titles || {})) {
+                rememberTitle(cid, title);
+              }
             }
           }
         } catch (err) {
@@ -302,39 +458,108 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
 
   async function runKeepAliveTick() {
     if (stopped || scheduling || !keepaliveEngine || clients.size === 0) return;
-    const settings = settingsStore.get();
-    if (!settings.enabled || !settings.keepaliveEnabled) return;
+
+    const globalSettings = settingsStore.get();
+    const overrideItems = settingsStore.listConversationOverrides();
+    const hasAnyEnabledOverride = overrideItems.some(item => item.overrides.keepaliveEnabled === true);
+    // Fast-exit with zero CDP evals when keep-alive is disabled globally AND no conversation opted in.
+    if (!globalSettings.keepaliveEnabled && !hasAnyEnabledOverride) return;
 
     scheduling = true;
+    const nowMs = Date.now();
     try {
+      // Prune stale recentWarmConvs entries.
+      for (const [cid, seenAt] of recentWarmConvs.entries()) {
+        if (nowMs - seenAt > RECENT_CONV_TTL_MS) recentWarmConvs.delete(cid);
+      }
+
       const checkedConvs = new Set();
+
+      // 1. Evaluate currently focused conversations across all connected windows using their effective settings.
       for (const client of clients.values()) {
         let convId = '';
         try {
-          const r = await client.send('Runtime.evaluate', {
-            expression: `(location.pathname.match(/^\\/(?:c|conversation|conversations)\\/([a-zA-Z0-9_-]+)/) || [])[1] || ''`,
-            returnByValue: true
-          }, 4000);
-          convId = String(r?.result?.value || '').trim();
+          convId = await readFocusedConvId(client);
+          client.focusedConvId = convId;
+          if (convId) trackActiveConv(convId, nowMs);
         } catch {
           continue;
         }
         if (!convId || checkedConvs.has(convId)) continue;
         checkedConvs.add(convId);
 
+        const st = settingsStore.getState(convId);
+        if (!st.effective.keepaliveEnabled) continue;
+
         const rawSnap = sessionReader.readConversation(convId);
         if (!rawSnap) continue;
+        const preView = keepaliveEngine.getConversationKeepAliveView(rawSnap, st.effective, null, nowMs, st.overrides);
+        if (!preView?.shouldProbe) continue;
+
         const live = await keepaliveEngine.inspectRendererLiveState(client, convId).catch(() => null);
-        const view = keepaliveEngine.getConversationKeepAliveView(rawSnap, settings, live);
+        if (live?.title) rememberTitle(convId, live.title);
+        const view = keepaliveEngine.getConversationKeepAliveView(rawSnap, st.effective, live, Date.now(), st.overrides);
         if (view?.shouldProbe) {
           await keepaliveEngine.executeProbe({
             client,
             convId,
             sessionReader,
-            settings,
+            settings: st.effective,
+            convOverrides: st.overrides,
             manual: false,
-            onBroadcast: broadcastRefresh
+            onBroadcast: broadcastRefresh,
+            onProbeState: broadcastProbeState
           });
+        }
+      }
+
+      // 2. Evaluate background conversations whose effective keepaliveEnabled is true
+      //    (both explicitly overridden conversations and recently focused conversations inheriting global ON).
+      const bgCandidateIds = [];
+      const seenBg = new Set(checkedConvs);
+      for (const item of overrideItems) {
+        if (!seenBg.has(item.conversationId)) {
+          seenBg.add(item.conversationId);
+          bgCandidateIds.push(item.conversationId);
+        }
+      }
+      const recentSorted = [...recentWarmConvs.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_BACKGROUND_CANDIDATES);
+      for (const [cid] of recentSorted) {
+        if (!seenBg.has(cid)) {
+          seenBg.add(cid);
+          bgCandidateIds.push(cid);
+        }
+      }
+
+      for (const convId of bgCandidateIds) {
+        const st = settingsStore.getState(convId);
+        if (!st.effective.keepaliveEnabled) continue;
+
+        const rawSnap = sessionReader.readConversation(convId);
+        if (!rawSnap) continue;
+        const preView = keepaliveEngine.getConversationKeepAliveView(rawSnap, st.effective, null, Date.now(), st.overrides);
+        if (!preView?.shouldProbe) continue;
+
+        for (const client of clients.values()) {
+          const live = await keepaliveEngine.inspectRendererLiveState(client, convId).catch(() => null);
+          if (live?.title) rememberTitle(convId, live.title);
+          if (!live?.hasSummary || live.status !== 1 || !live.canSend || !live.canRevert) continue;
+          const view = keepaliveEngine.getConversationKeepAliveView(rawSnap, st.effective, live, Date.now(), st.overrides);
+          if (view?.shouldProbe) {
+            await keepaliveEngine.executeProbe({
+              client,
+              convId,
+              sessionReader,
+              settings: st.effective,
+              convOverrides: st.overrides,
+              manual: false,
+              onBroadcast: broadcastRefresh,
+              onProbeState: broadcastProbeState
+            });
+          }
+          break;
         }
       }
     } catch (err) {
@@ -353,6 +578,20 @@ export function startCdpHost({ version = '2.0.0', settingsStore, sessionReader, 
   return {
     broadcastSettings,
     broadcastRefresh,
+    getFocusedConversations() {
+      const seen = new Set();
+      const out = [];
+      for (const client of clients.values()) {
+        const cid = String(client.focusedConvId || '').trim();
+        if (!cid || seen.has(cid)) continue;
+        seen.add(cid);
+        out.push({ conversationId: cid, title: knownTitles.get(cid) || '' });
+      }
+      return out;
+    },
+    getConversationTitle(convId) {
+      return knownTitles.get(String(convId || '').trim()) || '';
+    },
     health() {
       return {
         connectedWindows: clients.size,

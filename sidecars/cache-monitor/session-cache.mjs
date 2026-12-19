@@ -61,6 +61,23 @@ export function matchPrice(modelStr = '') {
   return MODEL_PRICES[0];
 }
 
+export function estimateTurnCostUsd(modelStr = '', { cacheReadTokens = 0, uncachedInputTokens = 0, outputTokens = 0 } = {}) {
+  const price = matchPrice(modelStr);
+  const cr = Math.max(0, Number(cacheReadTokens) || 0);
+  const uncached = Math.max(0, Number(uncachedInputTokens) || 0);
+  const out = Math.max(0, Number(outputTokens) || 0);
+  const cacheReadUsd = (cr * price.cache) / 1e6;
+  const uncachedInputUsd = (uncached * price.input) / 1e6;
+  const outputUsd = (out * price.output) / 1e6;
+  const round6 = v => Math.round(v * 1e6) / 1e6;
+  return {
+    cacheReadUsd: round6(cacheReadUsd),
+    uncachedInputUsd: round6(uncachedInputUsd),
+    outputUsd: round6(outputUsd),
+    totalUsd: round6(cacheReadUsd + uncachedInputUsd + outputUsd)
+  };
+}
+
 export function normalizeModelKey(modelStr = '', modelEnum = null) {
   const s = String(modelStr || '').trim().toLowerCase();
   if (s) {
@@ -208,9 +225,11 @@ export function createSessionCacheReader(home = homedir()) {
       let lastGen = null;
       let savedUsd = 0;
       let requestCount = 0;
+      let rawGenCount = 0;
       const validGens = [];
 
       for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
+        rawGenCount += 1;
         let gen;
         try { gen = decodeGenRow(row.data); } catch { continue; }
         if (gen.error) continue;
@@ -269,8 +288,11 @@ export function createSessionCacheReader(home = homedir()) {
         const curr = validGens[i];
         if (!prev.timestampMs || !curr.timestampMs) continue;
         if (prev.modelKey !== curr.modelKey) continue;
+        // Skip transitions across different API providers or upstream sessions (cannot share KV cache).
+        if (prev.apiProvider && curr.apiProvider && prev.apiProvider !== curr.apiProvider) continue;
+        if (prev.sessionId && curr.sessionId && prev.sessionId !== curr.sessionId) continue;
         const gapSec = Math.round((curr.timestampMs - prev.timestampMs) / 1000);
-        if (gapSec < 15 || gapSec > 7200) continue;
+        if (gapSec < 15 || gapSec > 14400) continue;
         // Skip compaction drops where context shrank dramatically (<60% of previous totalInput).
         if (prev.totalInput > 0 && curr.totalInput < prev.totalInput * 0.6) continue;
         recentTransitions.push({
@@ -281,6 +303,7 @@ export function createSessionCacheReader(home = homedir()) {
           hitPct: curr.hitPct,
           totalInput: curr.totalInput,
           cacheReadTokens: curr.cacheReadTokens,
+          prevTimestampMs: prev.timestampMs,
           timestampMs: curr.timestampMs
         });
       }
@@ -297,6 +320,7 @@ export function createSessionCacheReader(home = homedir()) {
         requestCount,
         stepCount,
         genCount: requestCount,
+        rawGenCount,
         lastGen,
         recentTransitions
       };

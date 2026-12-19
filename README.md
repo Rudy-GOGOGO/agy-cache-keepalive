@@ -32,6 +32,15 @@ Full methodology, raw tables, and reproducible scripts:
 
 ## Core Capabilities
 
+- **Probe Ledger, Real Cost & Net ROI Attribution (v2.2–v2.3)**:
+  - **Persistent probe history & error visibility**: Records the latest 60 auto/manual probe events (timestamp, conversation, hit/miss/error, gap, cache-read / uncached-input / output tokens, rollback status, failure reason) and persists per-conversation `virtualLastWarmAtMs` across sidecar restarts.
+  - **Honest 3-part cost accounting**: Calculates every probe's true estimated spend (`cacheRead + uncachedInput + output`), exposing both per-probe estimates (`Hit` vs `Miss` cost) and cumulative model/session spend.
+  - **Strict savings separation**: Clearly distinguishes **All cache saved** (natural back-to-back turns & tool calls) from **Keep-alive saved** (only credits returning real turns that hit `≥75%` after idling *beyond* the estimated TTL) and shows **Keep-alive Net ROI** (`Keep-alive saved − Probe spend`).
+  - **Estimated vs. observed clarity**: Distinguishes local timer estimates (`Exp?` / `Likely Expired (Est.)`) from observed cold reads (`hit < 50%`) and displays the remaining AFK idle keep-alive window separately from single-turn TTL.
+- **Global Defaults + Per-Conversation Policy Overrides (v2.1)**:
+  - All keep-alive & TTL policy settings (active keep-alive switch, adaptive AIMD, interval ceiling / fixed interval, min context tokens, max idle cutoff, manual TTL, and expiry warning) support per-conversation overrides with automatic pruning when matching global defaults; UI display preferences remain global and hiding the pill never stops background keep-alive.
+  - Supports bidirectional overrides & background renewal: keep global keep-alive OFF and enable specific high-context threads, or keep global ON and mute specific threads; active threads with effective keep-alive ON continue staying warm even after switching tabs.
+  - **Strict AIMD & TTL isolation**: Passive real turns continue refining per-model TTL estimates across chats, while natural expirations on non-keep-alive chats and manual non-adaptive probes never shrink the shared AIMD interval or falsely trip the circuit breaker.
 - **Active Silent Keep-Alive (Default ON)**:
   - Periodically renews the focused conversation's KV prefix cache using the exact parent `modelEnum` and immediately reverts the ping turn with `{ conversationOnly: true }` (never touches workspace files).
   - Race-safe rollback: only reverts if no concurrent user turn was appended during the ~2.5s probe flight.

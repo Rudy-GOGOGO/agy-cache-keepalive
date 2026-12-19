@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { createSettingsStore, DEFAULT_SETTINGS, isValidSetting } from '../sidecars/cache-monitor/settings.mjs';
-import { createSessionCacheReader, matchPrice, normalizeModelKey } from '../sidecars/cache-monitor/session-cache.mjs';
+import { createSessionCacheReader, estimateTurnCostUsd, matchPrice, normalizeModelKey } from '../sidecars/cache-monitor/session-cache.mjs';
 import { createKeepAliveEngine, evaluateKeepAliveEligibility } from '../sidecars/cache-monitor/keepalive.mjs';
+import { isHubTarget } from '../sidecars/cache-monitor/cdp-host.mjs';
+import { startWebUi } from '../sidecars/cache-monitor/web-ui.mjs';
 
 function encodeVarint(value) {
   let v = BigInt(value);
@@ -279,6 +281,664 @@ test('ingestSnapshot deduplicates across restarts and newer hits supersede old e
     engine2.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 560, hitPct: 99.0, source: 'real', nowMs: now + 60_000 });
     const recoveredTtl = engine2.getSummary(now + 60_000).models[0].estimatedTtlSec;
     assert.ok(recoveredTtl > 350, `Expected recovered TTL > 350, got ${recoveredTtl}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settings store supports per-conversation policy overrides, auto-pruning, single-field reset, and legacy file migration', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cache-conv-settings-'));
+  try {
+    // Seed a legacy v2.0 flat settings.json without a conversations key.
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+      ...DEFAULT_SETTINGS,
+      keepaliveEnabled: false,
+      keepaliveMaxIdleMin: 45
+    }));
+
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().keepaliveEnabled, false);
+    assert.equal(store.get().keepaliveMaxIdleMin, 45);
+    assert.deepEqual(store.getAllConversationOverrides(), {});
+
+    // Override conversation A with all 7 policy keys.
+    const stA = store.setConversation('conv-a', {
+      keepaliveEnabled: true,
+      keepaliveAdaptive: false,
+      keepaliveIntervalSec: 180,
+      keepaliveMinContextTokens: 16000,
+      keepaliveMaxIdleMin: 60,
+      ttlSec: 480,
+      warnSec: 90
+    });
+    assert.equal(stA.hasOverrides, true);
+    assert.equal(stA.global.keepaliveEnabled, false);
+    assert.equal(stA.effective.keepaliveEnabled, true);
+    assert.equal(stA.effective.keepaliveIntervalSec, 180);
+    assert.equal(stA.effective.ttlSec, 480);
+    assert.equal(stA.effective.warnSec, 90);
+
+    // Global-only UI chrome keys cannot be overridden per conversation.
+    assert.throws(() => store.setConversation('conv-a', { popoverTrigger: 'click' }));
+    assert.throws(() => store.setConversation('conv-a', { iconOnly: true }));
+    assert.throws(() => store.setConversation('conv-a', { enabled: false }));
+
+    // Conversation B inherits global defaults untouched.
+    const effB = store.getEffective('conv-b');
+    assert.equal(effB.keepaliveEnabled, false);
+    assert.equal(effB.keepaliveMaxIdleMin, 45);
+
+    // Setting a per-conversation key back to match global default auto-prunes the override!
+    const stPruned = store.setConversation('conv-a', { keepaliveEnabled: false });
+    assert.equal(Object.hasOwn(stPruned.overrides, 'keepaliveEnabled'), false);
+    assert.equal(stPruned.effective.keepaliveEnabled, false);
+
+    // Re-enable conv-a and unset keepaliveMaxIdleMin via null -> falls back to global.
+    store.setConversation('conv-a', { keepaliveEnabled: true });
+    const stA2 = store.setConversation('conv-a', { keepaliveMaxIdleMin: null });
+    assert.equal(Object.hasOwn(stA2.overrides, 'keepaliveMaxIdleMin'), false);
+    assert.equal(stA2.effective.keepaliveMaxIdleMin, 45);
+    assert.equal(stA2.effective.keepaliveEnabled, true);
+
+    // Reload from disk verifies persistence.
+    const reloaded = createSettingsStore(dir);
+    assert.equal(reloaded.getEffective('conv-a').keepaliveEnabled, true);
+    assert.equal(reloaded.getEffective('conv-a').keepaliveMaxIdleMin, 45);
+    assert.equal(reloaded.getEffective('conv-b').keepaliveEnabled, false);
+
+    // Validation rejects bad conversationId and invalid setting values.
+    assert.throws(() => reloaded.setConversation('../escape', { keepaliveEnabled: true }));
+    assert.throws(() => reloaded.setConversation('conv-a', { keepaliveIntervalSec: 5 }));
+    assert.throws(() => reloaded.setConversation('conv-a', { unknownKey: true }));
+
+    // Global reset keeps conversation overrides by default.
+    reloaded.reset();
+    assert.equal(reloaded.get().keepaliveEnabled, DEFAULT_SETTINGS.keepaliveEnabled);
+    assert.equal(reloaded.getConversationOverrides('conv-a').keepaliveIntervalSec, 180);
+
+    // Resetting single conversation removes its entry cleanly.
+    const cleared = reloaded.resetConversation('conv-a');
+    assert.equal(cleared.hasOverrides, false);
+    assert.deepEqual(reloaded.getAllConversationOverrides(), {});
+    const persisted = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'));
+    assert.equal(persisted.conversations, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('keep-alive eligibility decouples pill visibility, avoids expiry deadlock, and respects manual intervals up to 900s', () => {
+  const now = 1_797_400_000_000;
+  const snapA = {
+    conversationId: 'conv-a',
+    usedTokens: 20000,
+    lastRequestAtMs: now - 200_000,
+    modelKey: 'gemini-4-neon'
+  };
+  const snapB = {
+    conversationId: 'conv-b',
+    usedTokens: 80000,
+    lastRequestAtMs: now - 400_000,
+    modelKey: 'gemini-4-neon'
+  };
+  const freshModel = { estimatedTtlSec: 540, currentIntervalSec: 360, lastShrinkAtMs: 0, lastRelaxAtMs: 0, breakerUntilMs: 0, samples: [] };
+  const shrunkModel = { estimatedTtlSec: 300, currentIntervalSec: 210, lastShrinkAtMs: now - 60_000, lastRelaxAtMs: 0, breakerUntilMs: 0, samples: [{ ts: now - 60_000, gapSec: 360, hitPct: 0 }] };
+  const idleLive = { hasSummary: true, status: 1, hasComposerDraft: false, canSend: true, canRevert: true };
+
+  // P0.4: Hiding bottom-bar pill (`enabled: false`) MUST NOT disable keep-alive!
+  const hiddenPill = evaluateKeepAliveEligibility({
+    snapshot: snapB,
+    settings: { ...DEFAULT_SETTINGS, enabled: false, keepaliveEnabled: true },
+    modelEntry: freshModel,
+    convRuntime: {},
+    liveState: idleLive,
+    nowMs: now
+  });
+  assert.equal(hiddenPill.shouldProbe, true);
+  assert.equal(hiddenPill.state, 'due');
+
+  // Global OFF, but Conv A explicitly ON with 16K threshold & 180s interval.
+  const globalOff = { ...DEFAULT_SETTINGS, keepaliveEnabled: false };
+  const convAOverrides = { keepaliveEnabled: true, keepaliveMinContextTokens: 16000, keepaliveIntervalSec: 180 };
+  const convAEffective = { ...globalOff, ...convAOverrides };
+
+  const evalA = evaluateKeepAliveEligibility({
+    snapshot: snapA,
+    settings: convAEffective,
+    modelEntry: freshModel,
+    convRuntime: {},
+    liveState: idleLive,
+    convOverrides: convAOverrides,
+    nowMs: now
+  });
+  assert.equal(evalA.shouldProbe, true);
+  assert.equal(evalA.effectiveIntervalSec, 180);
+
+  // Conv B follows global OFF -> disabled even with 80K tokens.
+  const evalB = evaluateKeepAliveEligibility({
+    snapshot: snapB,
+    settings: globalOff,
+    modelEntry: freshModel,
+    convRuntime: {},
+    liveState: idleLive,
+    convOverrides: {},
+    nowMs: now
+  });
+  assert.equal(evalB.shouldProbe, false);
+  assert.equal(evalB.state, 'disabled');
+
+  // If AIMD already shrunk model interval to 210s due to real evictions, adaptive Conv override of 300s caps at 210s.
+  const evalShrunk = evaluateKeepAliveEligibility({
+    snapshot: snapB,
+    settings: { ...DEFAULT_SETTINGS, keepaliveIntervalSec: 300 },
+    modelEntry: shrunkModel,
+    convRuntime: {},
+    liveState: idleLive,
+    convOverrides: { keepaliveIntervalSec: 300 },
+    nowMs: now
+  });
+  assert.equal(evalShrunk.effectiveIntervalSec, 210);
+
+  // P0.5: Global stricter interval (240s) applies even after AIMD has relaxed model to 414s.
+  const relaxedModel = { estimatedTtlSec: 600, currentIntervalSec: 414, lastShrinkAtMs: 0, lastRelaxAtMs: now - 10_000, breakerUntilMs: 0, samples: [{ ts: now - 10_000, gapSec: 400, hitPct: 98 }] };
+  const evalGlobalCeiling = evaluateKeepAliveEligibility({
+    snapshot: snapB,
+    settings: { ...DEFAULT_SETTINGS, keepaliveIntervalSec: 240 },
+    modelEntry: relaxedModel,
+    convRuntime: {},
+    liveState: idleLive,
+    nowMs: now
+  });
+  assert.equal(evalGlobalCeiling.effectiveIntervalSec, 240);
+
+  // P0.5: Manual non-adaptive mode allows intervals up to 900s without silent 480s clamping,
+  // and does NOT deadlock on already_expired when interval > ttl * 1.25.
+  const evalFixed = evaluateKeepAliveEligibility({
+    snapshot: { ...snapB, lastRequestAtMs: now - 610_000 },
+    settings: { ...DEFAULT_SETTINGS, keepaliveAdaptive: false, keepaliveIntervalSec: 600, ttlSec: 300 },
+    modelEntry: shrunkModel,
+    convRuntime: {},
+    liveState: idleLive,
+    convOverrides: { keepaliveAdaptive: false, keepaliveIntervalSec: 600, ttlSec: 300 },
+    nowMs: now
+  });
+  assert.equal(evalFixed.effectiveIntervalSec, 600);
+  assert.equal(evalFixed.effectiveTtlSec, 300);
+  assert.equal(evalFixed.shouldProbe, true);
+});
+
+test('passive real misses and manual probes NEVER poison shared AIMD interval or breaker; zombie default bucket is never persisted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-isolation-'));
+  try {
+    const engine = createKeepAliveEngine({ dir });
+    const now = 1_797_500_000_000;
+
+    // 1. Passive real misses from idle non-keepalive chats (even 4 consecutive misses!) must NOT shrink currentIntervalSec or trip breaker.
+    for (let i = 0; i < 4; i++) {
+      engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+        gapSec: 1200, hitPct: 0, source: 'real', adaptiveProbe: false, nowMs: now + i * 60_000
+      });
+    }
+    let summary = engine.getSummary(now + 240_000).models[0];
+    assert.equal(summary.currentIntervalSec, 360);
+    assert.equal(summary.breakerActive, false);
+
+    // 2. Non-adaptive fixed-interval probe misses (e.g. a chat set to fixed 480s) must NOT shrink shared AIMD interval.
+    for (let i = 0; i < 3; i++) {
+      engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+        gapSec: 480, hitPct: 0, source: 'probe', adaptiveProbe: false, nowMs: now + 300_000 + i * 60_000
+      });
+    }
+    summary = engine.getSummary(now + 500_000).models[0];
+    assert.equal(summary.currentIntervalSec, 360);
+    assert.equal(summary.breakerActive, false);
+
+    // 3. Over-gap adaptive probe miss (e.g. laptop slept 900s when interval was 360s) must NOT shrink AIMD interval.
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 900, hitPct: 0, source: 'probe', adaptiveProbe: true, nowMs: now + 600_000
+    });
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', {
+      gapSec: 900, hitPct: 0, source: 'probe', adaptiveProbe: true, nowMs: now + 700_000
+    });
+    summary = engine.getSummary(now + 700_000).models[0];
+    assert.equal(summary.currentIntervalSec, 360);
+
+    // 4. Cold/default conversation view must NOT leak a zombie "default" bucket into summary or disk.
+    const coldView = engine.getConversationKeepAliveView({
+      conversationId: 'conv-cold',
+      modelKey: 'default',
+      modelName: '',
+      usedTokens: 0,
+      lastRequestAtMs: null,
+      recentTransitions: []
+    }, DEFAULT_SETTINGS, null, now + 710_000);
+    assert.equal(coldView.state, 'cold');
+    assert.equal(engine.getSummary(now + 710_000).models.some(m => m.modelKey === 'default'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cross-conversation ingestSnapshot tracks high-water mark per conversation and AIMD recovers when hits resume', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-crossconv-'));
+  try {
+    const engine = createKeepAliveEngine({ dir });
+    const now = 1_797_600_000_000;
+
+    // Conv A ingests a transition at T = now - 5s.
+    engine.ingestSnapshot({
+      conversationId: 'conv-a',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      lastRequestAtMs: now - 5_000,
+      lastGen: { idx: 2, hitPct: 98.0 },
+      recentTransitions: [
+        { genIdx: 2, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 300, hitPct: 98.0, prevTimestampMs: now - 305_000, timestampMs: now - 5_000 }
+      ]
+    }, now);
+    assert.equal(engine.getSummary(now).models[0].sampleCount, 1);
+
+    // Conv B has an earlier un-ingested transition at T = now - 20s -> MUST NOT be dropped by Conv A's newer timestamp!
+    engine.ingestSnapshot({
+      conversationId: 'conv-b',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      lastRequestAtMs: now - 20_000,
+      lastGen: { idx: 3, hitPct: 97.5 },
+      recentTransitions: [
+        { genIdx: 3, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 420, hitPct: 97.5, prevTimestampMs: now - 440_000, timestampMs: now - 20_000 }
+      ]
+    }, now + 1_000);
+    assert.equal(engine.getSummary(now + 1_000).models[0].sampleCount, 2);
+
+    // Trigger AIMD shrink via 2 adaptive probe misses within interval -> 360 -> 234s.
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 360, hitPct: 0, source: 'probe', adaptiveProbe: true, nowMs: now + 10_000 });
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 360, hitPct: 0, source: 'probe', adaptiveProbe: true, nowMs: now + 20_000 });
+    assert.equal(engine.getSummary(now + 20_000).models[0].currentIntervalSec, 234);
+
+    // After 35 min cooldown, a clean hit at gap=480s refutes the old eviction and smoothly recovers currentIntervalSec!
+    const later = now + 35 * 60 * 1000;
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 480, hitPct: 98.5, source: 'real', adaptiveProbe: false, nowMs: later });
+    const recovered = engine.getSummary(later).models[0];
+    assert.ok(recovered.estimatedTtlSec >= 500, `Expected recovered TTL >= 500, got ${recovered.estimatedTtlSec}`);
+    assert.ok(recovered.currentIntervalSec > 280, `Expected recovered interval > 280, got ${recovered.currentIntervalSec}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('post-warm breaker resets postWarmMissStreak cleanly after tripping so it never re-trips prematurely', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-postwarm-'));
+  try {
+    const engine = createKeepAliveEngine({ dir });
+    const now = 1_797_700_000_000;
+
+    engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 120, hitPct: 0, source: 'real', isPostWarmReal: true, adaptiveProbe: false, nowMs: now });
+    const tripped = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 120, hitPct: 0, source: 'real', isPostWarmReal: true, adaptiveProbe: false, nowMs: now + 10_000 });
+    assert.ok(tripped.breakerUntilMs > now + 10_000);
+    assert.equal(tripped.postWarmMissStreak, 0);
+
+    // After 2h cooldown expires naturally, a single post-warm miss MUST NOT immediately re-trip the breaker.
+    const afterCooldown = tripped.breakerUntilMs + 1000;
+    const singleMiss = engine.recordObservation('gemini-4-neon', 'Gemini 4 Neon (High)', { gapSec: 120, hitPct: 0, source: 'real', isPostWarmReal: true, adaptiveProbe: false, nowMs: afterCooldown });
+    assert.equal(singleMiss.breakerUntilMs, 0);
+    assert.equal(singleMiss.postWarmMissStreak, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('web UI HTTP API handles scoped global and per-conversation settings and resets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cache-webui-'));
+  const prevPort = process.env.SIDECAR_PORT;
+  const prevToken = process.env.SIDECAR_TOKEN;
+  const store = createSettingsStore(dir);
+  let close = null;
+  try {
+    // Use an ephemeral high port by letting Node bind or picking a free one via http server check.
+    const net = await import('node:net');
+    const port = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+      s.on('error', reject);
+    });
+    process.env.SIDECAR_PORT = String(port);
+    process.env.SIDECAR_TOKEN = 'test-secret-token';
+
+    const getPayload = () => ({
+      version: '2.1.0',
+      settings: store.get(),
+      globalSettings: store.get(),
+      conversationOverrides: store.getAllConversationOverrides(),
+      conversations: store.listConversationOverrides().map(item => ({
+        conversationId: item.conversationId,
+        overrides: item.overrides,
+        effective: store.getEffective(item.conversationId),
+        hasOverrides: true
+      })),
+      health: { connectedWindows: 0 },
+      keepaliveSummary: { models: [] }
+    });
+
+    close = await startWebUi({
+      version: '2.1.0',
+      getPayload,
+      onSetSettings: async body => {
+        if (body && ('scope' in body || 'patch' in body || 'conversationId' in body)) {
+          if (body.scope === 'conversation') store.setConversation(body.conversationId, body.patch || {});
+          else store.set(body.patch || {});
+        } else {
+          store.set(body || {});
+        }
+      },
+      onResetSettings: async body => {
+        if (body?.scope === 'conversation' && body?.conversationId) store.resetConversation(body.conversationId);
+        else if (body?.scope === 'all_conversations') store.resetAllConversations();
+        else store.reset();
+      }
+    });
+
+    const headers = { 'x-sidecar-token': 'test-secret-token', 'Content-Type': 'application/json' };
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Update global to keepaliveEnabled: false.
+    let res = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ scope: 'global', patch: { keepaliveEnabled: false } })
+    });
+    assert.equal(res.status, 200);
+    let data = await res.json();
+    assert.equal(data.globalSettings.keepaliveEnabled, false);
+
+    // 2. Enable keepalive ONLY for conv-1 with custom idle cutoff.
+    res = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        scope: 'conversation',
+        conversationId: 'conv-1',
+        patch: { keepaliveEnabled: true, keepaliveMaxIdleMin: 60 }
+      })
+    });
+    assert.equal(res.status, 200);
+    data = await res.json();
+    assert.equal(data.globalSettings.keepaliveEnabled, false);
+    assert.equal(data.conversationOverrides['conv-1'].keepaliveEnabled, true);
+    assert.equal(data.conversationOverrides['conv-1'].keepaliveMaxIdleMin, 60);
+
+    // 3. Reset conv-1 back to global defaults.
+    res = await fetch(`${baseUrl}/api/reset`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ scope: 'conversation', conversationId: 'conv-1' })
+    });
+    assert.equal(res.status, 200);
+    data = await res.json();
+    assert.deepEqual(data.conversationOverrides, {});
+  } finally {
+    if (close) await close();
+    if (prevPort === undefined) delete process.env.SIDECAR_PORT;
+    else process.env.SIDECAR_PORT = prevPort;
+    if (prevToken === undefined) delete process.env.SIDECAR_TOKEN;
+    else process.env.SIDECAR_TOKEN = prevToken;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probe ledger persists virtualLastWarmAtMs, hit/miss/error history, and real 3-part cost breakdown across restarts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-ledger-'));
+  try {
+    // Verify 3-part turn cost math for Gemini 4 Neon ($3/M input, $0.15/M cache, $15/M output).
+    const hitCost = estimateTurnCostUsd('Gemini 4 Neon (High)', {
+      cacheReadTokens: 300000,
+      uncachedInputTokens: 2000,
+      outputTokens: 25
+    });
+    assert.equal(hitCost.cacheReadUsd, 0.045);
+    assert.equal(hitCost.uncachedInputUsd, 0.006);
+    assert.equal(hitCost.outputUsd, 0.000375);
+    assert.equal(hitCost.totalUsd, 0.051375);
+
+    const now = 1_797_800_000_000;
+    const engine1 = createKeepAliveEngine({ dir });
+
+    // 1. Hit probe
+    engine1.recordProbeResult({
+      conversationId: 'conv-ledger',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      hitPct: 99.3,
+      cacheReadTokens: 300000,
+      totalInput: 302000,
+      outputTokens: 25,
+      reverted: true,
+      nowMs: now - 120_000
+    });
+
+    // 2. Miss probe (cold read!)
+    engine1.recordProbeResult({
+      conversationId: 'conv-ledger',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'manual',
+      gapSec: 420,
+      hitPct: 0,
+      cacheReadTokens: 0,
+      totalInput: 100000,
+      outputTokens: 20,
+      reverted: true,
+      nowMs: now - 60_000
+    });
+
+    // 3. Error probe
+    engine1.recordProbeResult({
+      conversationId: 'conv-ledger',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      error: 'Timed out waiting for keep-alive probe response',
+      nowMs: now - 10_000
+    });
+
+    // Reload from disk to verify persistence across sidecar restart!
+    const engine2 = createKeepAliveEngine({ dir });
+    const summary = engine2.getSummary(now);
+    assert.equal(summary.recentProbes.length, 3);
+    assert.equal(summary.recentProbes[0].status, 'error');
+    assert.equal(summary.recentProbes[0].error, 'Timed out waiting for keep-alive probe response');
+    assert.equal(summary.recentProbes[1].status, 'miss');
+    assert.equal(summary.recentProbes[1].costUsd, 0.3003);
+    assert.equal(summary.recentProbes[2].status, 'hit');
+    assert.equal(summary.recentProbes[2].costUsd, 0.051375);
+
+    assert.equal(summary.totals.totalProbes, 2);
+    assert.equal(summary.totals.successfulProbes, 1);
+    assert.equal(summary.totals.missedProbes, 1);
+    assert.equal(summary.totals.failedProbes, 1);
+    assert.equal(summary.totals.costTrackedProbes, 2);
+    assert.equal(summary.totals.totalProbeCostUsd, 0.351675);
+
+    // Verify persisted virtualLastWarmAtMs keeps effectiveLastWarmAtMs fresh and exposes error + idleRemainingSec.
+    const view = engine2.getConversationKeepAliveView({
+      conversationId: 'conv-ledger',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      usedTokens: 300000,
+      lastRequestAtMs: now - 15 * 60 * 1000,
+      lastGen: { idx: 10, hitPct: 98.0 },
+      recentTransitions: []
+    }, { ...DEFAULT_SETTINGS, keepaliveEnabled: true, keepaliveMaxIdleMin: 45 }, null, now);
+
+    assert.equal(view.effectiveLastWarmAtMs, now - 60_000);
+    assert.equal(view.warmSource, 'probe');
+    assert.equal(view.idleRemainingSec, 30 * 60);
+    assert.equal(view.sessionProbeCount, 2);
+    assert.equal(view.sessionProbeHitCount, 1);
+    assert.equal(view.sessionProbeMissCount, 1);
+    assert.equal(view.sessionProbeErrorCount, 1);
+    assert.equal(view.sessionProbeCostUsd, 0.351675);
+    assert.equal(view.lastError, 'Timed out waiting for keep-alive probe response');
+    assert.equal(view.recentProbes.length, 3);
+    assert.ok(view.estimatedHitProbeCostUsd > 0.04 && view.estimatedHitProbeCostUsd < 0.08);
+    assert.ok(view.estimatedMissProbeCostUsd > 0.89 && view.estimatedMissProbeCostUsd < 0.92);
+
+    // Verify a newer real user turn clears stale lastError & idle probeCount while preserving session ledger.
+    const viewAfterReal = engine2.getConversationKeepAliveView({
+      conversationId: 'conv-ledger',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      usedTokens: 305000,
+      lastRequestAtMs: now + 5_000,
+      lastGen: { idx: 11, hitPct: 99.0 },
+      recentTransitions: []
+    }, { ...DEFAULT_SETTINGS, keepaliveEnabled: true, keepaliveMaxIdleMin: 45 }, null, now + 6_000);
+
+    assert.equal(viewAfterReal.lastError, '');
+    assert.equal(viewAfterReal.convProbeCount, 0);
+    assert.equal(viewAfterReal.sessionProbeCount, 2);
+    assert.equal(viewAfterReal.sessionProbeCostUsd, 0.351675);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isHubTarget matches Antigravity Hub pages and rejects local dev servers and swarm pages', () => {
+  const mk = (url, title = '') => ({ type: 'page', url, title, webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
+  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/c/0b499c93-20de-46f5-834c-24849cd5c949?tab=agent-tab-5', '项目评估 - Antigravity')), true);
+  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/', 'Antigravity')), true);
+  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/customizations', 'Customizations')), true);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:4173/', 'AI 内容与知识工作台 · Workbench')), false);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:8787/', '个人投研工作台 · AI Stock Workbench')), false);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:4789/?conversationId=cd73a01c', 'Context · 182.9k')), false);
+  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/swarm/abc', 'Swarm - Antigravity')), false);
+  assert.equal(isHubTarget({ ...mk('https://127.0.0.1:57249/c/abc', 'Antigravity'), type: 'iframe' }), false);
+});
+
+test('keep-alive rescue attribution strictly separates tool-saved cold reads from natural cache hits and computes net ROI', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ka-rescue-'));
+  try {
+    const engine = createKeepAliveEngine({ dir });
+    const t0 = 1_797_900_000_000;
+
+    // Scenario 1: User idles 20 min (> 14m = 840s TTL); keep-alive probes at 6m, 12m, 18m; user returns at 20m and hits 300K cache!
+    // Even if 2 extra tool calls already executed before ingestSnapshot polls, ONLY the returning turn (genIdx 50) is credited once.
+    engine.recordProbeResult({
+      conversationId: 'conv-rescue',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      hitPct: 99.3,
+      cacheReadTokens: 300000,
+      totalInput: 302000,
+      outputTokens: 25,
+      idleAnchorRealMs: t0,
+      effectiveTtlSec: 840,
+      nowMs: t0 + 360_000
+    });
+    engine.recordProbeResult({
+      conversationId: 'conv-rescue',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      hitPct: 99.3,
+      cacheReadTokens: 300000,
+      totalInput: 302000,
+      outputTokens: 25,
+      idleAnchorRealMs: t0,
+      effectiveTtlSec: 840,
+      nowMs: t0 + 720_000
+    });
+    engine.recordProbeResult({
+      conversationId: 'conv-rescue',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      hitPct: 99.3,
+      cacheReadTokens: 300000,
+      totalInput: 302000,
+      outputTokens: 25,
+      idleAnchorRealMs: t0,
+      effectiveTtlSec: 840,
+      nowMs: t0 + 1_080_000
+    });
+
+    const returnSnap = {
+      conversationId: 'conv-rescue',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      usedTokens: 305000,
+      lastRequestAtMs: t0 + 1_230_000,
+      lastGen: { idx: 52, hitPct: 99.1, cacheReadTokens: 303000 },
+      recentTransitions: [
+        // The returning real turn at 20m (1200s > 840s TTL), spanning the reverted probes
+        { genIdx: 50, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 1200, hitPct: 99.0, cacheReadTokens: 300000, totalInput: 303000, prevTimestampMs: t0, timestampMs: t0 + 1_200_000 },
+        // Subsequent natural tool calls at +15s and +30s (must NOT be credited to keep-alive!)
+        { genIdx: 51, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 15, hitPct: 99.1, cacheReadTokens: 301500, totalInput: 304000, prevTimestampMs: t0 + 1_200_000, timestampMs: t0 + 1_215_000 },
+        { genIdx: 52, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 15, hitPct: 99.1, cacheReadTokens: 303000, totalInput: 305500, prevTimestampMs: t0 + 1_215_000, timestampMs: t0 + 1_230_000 }
+      ]
+    };
+
+    const view1 = engine.getConversationKeepAliveView(returnSnap, DEFAULT_SETTINGS, null, t0 + 1_235_000);
+    // 300K * ($3.00 - $0.15) / 1e6 = $0.855 saved on returning turn; 3 probes cost 3 * $0.051375 = $0.154125
+    assert.equal(view1.sessionKeepaliveRescues, 1);
+    assert.equal(view1.sessionKeepaliveSavedUsd, 0.855);
+    assert.equal(view1.sessionProbeCostUsd, 0.154125);
+    assert.equal(view1.sessionKeepaliveNetUsd, 0.700875);
+
+    // Re-polling the same snapshot must NEVER double-count the rescue.
+    const view1Again = engine.getConversationKeepAliveView(returnSnap, DEFAULT_SETTINGS, null, t0 + 1_240_000);
+    assert.equal(view1Again.sessionKeepaliveRescues, 1);
+    assert.equal(view1Again.sessionKeepaliveSavedUsd, 0.855);
+
+    // Scenario 2: User idles only 8 min (480s <= 840s TTL) after 1 probe -> returning turn hit would have survived naturally -> $0 rescued!
+    const t2 = t0 + 2_000_000;
+    engine.recordProbeResult({
+      conversationId: 'conv-early-return',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      mode: 'auto',
+      gapSec: 360,
+      hitPct: 99.3,
+      cacheReadTokens: 300000,
+      totalInput: 302000,
+      outputTokens: 25,
+      idleAnchorRealMs: t2,
+      effectiveTtlSec: 840,
+      nowMs: t2 + 360_000
+    });
+    const earlySnap = {
+      conversationId: 'conv-early-return',
+      modelKey: 'gemini-4-neon',
+      modelName: 'Gemini 4 Neon (High)',
+      usedTokens: 302000,
+      lastRequestAtMs: t2 + 480_000,
+      lastGen: { idx: 10, hitPct: 99.0, cacheReadTokens: 300000 },
+      recentTransitions: [
+        { genIdx: 10, modelKey: 'gemini-4-neon', modelName: 'Gemini 4 Neon (High)', gapSec: 480, hitPct: 99.0, cacheReadTokens: 300000, totalInput: 303000, prevTimestampMs: t2, timestampMs: t2 + 480_000 }
+      ]
+    };
+    const viewEarly = engine.getConversationKeepAliveView(earlySnap, DEFAULT_SETTINGS, null, t2 + 485_000);
+    assert.equal(viewEarly.sessionKeepaliveRescues, 0);
+    assert.equal(viewEarly.sessionKeepaliveSavedUsd, 0);
+    assert.equal(viewEarly.sessionKeepaliveNetUsd, -0.051375);
+
+    // Reload from disk verifies rescue totals & net ROI persist cleanly across sidecar restart!
+    const reloaded = createKeepAliveEngine({ dir });
+    const summary = reloaded.getSummary(t2 + 490_000);
+    assert.equal(summary.totals.totalKeepaliveRescues, 1);
+    assert.equal(summary.totals.totalKeepaliveSavedUsd, 0.855);
+    assert.equal(summary.totals.totalProbeCostUsd, 0.2055);
+    assert.equal(summary.totals.totalKeepaliveNetUsd, 0.6495);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
