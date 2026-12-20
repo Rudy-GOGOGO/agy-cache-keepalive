@@ -842,12 +842,12 @@ test('probe ledger persists virtualLastWarmAtMs, hit/miss/error history, and rea
 
 test('isHubTarget matches Antigravity Hub pages and rejects local dev servers and swarm pages', () => {
   const mk = (url, title = '') => ({ type: 'page', url, title, webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
-  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/c/0b499c93-20de-46f5-834c-24849cd5c949?tab=agent-tab-5', '项目评估 - Antigravity')), true);
+  assert.equal(isHubTarget(mk('https://127.0.0.1:57249/c/11111111-2222-3333-4444-555555555555?tab=agent-tab-5', 'Demo Project - Antigravity')), true);
   assert.equal(isHubTarget(mk('https://127.0.0.1:57249/', 'Antigravity')), true);
   assert.equal(isHubTarget(mk('https://127.0.0.1:57249/customizations', 'Customizations')), true);
-  assert.equal(isHubTarget(mk('http://127.0.0.1:4173/', 'AI 内容与知识工作台 · Workbench')), false);
-  assert.equal(isHubTarget(mk('http://127.0.0.1:8787/', '个人投研工作台 · AI Stock Workbench')), false);
-  assert.equal(isHubTarget(mk('http://127.0.0.1:4789/?conversationId=cd73a01c', 'Context · 182.9k')), false);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:4173/', 'Local Vite App')), false);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:8787/', 'Local Dev Server')), false);
+  assert.equal(isHubTarget(mk('http://127.0.0.1:4789/?conversationId=demo1234', 'Context · 182.9k')), false);
   assert.equal(isHubTarget(mk('https://127.0.0.1:57249/swarm/abc', 'Swarm - Antigravity')), false);
   assert.equal(isHubTarget({ ...mk('https://127.0.0.1:57249/c/abc', 'Antigravity'), type: 'iframe' }), false);
 });
