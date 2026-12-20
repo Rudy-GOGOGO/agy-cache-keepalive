@@ -57,6 +57,14 @@ Full methodology, raw tables, and reproducible scripts:
 
 ## Install & Uninstall
 
+### Option 1: Install via Antigravity CLI (Recommended)
+
+```bash
+agy plugin install https://github.com/Rudy-GOGOGO/agy-cache-keepalive
+```
+
+### Option 2: Install from Local Clone
+
 ```bash
 # Clone the repo
 git clone https://github.com/Rudy-GOGOGO/agy-cache-keepalive.git
@@ -78,6 +86,10 @@ sh ./uninstall.sh
 - **Plugin data directory**: writes only to `~/.gemini/antigravity/plugin_data/agy-cache-keepalive/{settings,keepalive-state}.json` (`0600`).
 - **Localhost only**: connects exclusively to Antigravity's local CDP endpoint (`127.0.0.1` via `DevToolsActivePort`) and serves its sidecar Web UI on `127.0.0.1` authenticated with `SIDECAR_TOKEN`. Makes **zero** external network requests.
 - **Zero tampering**: never modifies `app.asar` or Antigravity binaries; uses safe DOM APIs only (no `innerHTML` or `eval`).
+
+## Related Antigravity Plugins
+
+- **[agy-context-inspector](https://github.com/Rudy-GOGOGO/agy-context-inspector)** — Purely local, zero-pollution context browser for Antigravity 2.0 (Full Context Browser, File Activity, Subagent Network, MCP call traces, Hooks audit, Rules budget, and Skills timeline).
 
 ## License
 

@@ -57,6 +57,14 @@
 
 ## 安装与卸载
 
+### 方式一：通过 Antigravity CLI 一键安装（推荐）
+
+```bash
+agy plugin install https://github.com/Rudy-GOGOGO/agy-cache-keepalive
+```
+
+### 方式二：从源码本地安装
+
 ```bash
 # 克隆仓库
 git clone https://github.com/Rudy-GOGOGO/agy-cache-keepalive.git
@@ -78,6 +86,10 @@ sh ./uninstall.sh
 - **数据完全隔离**：仅写入 `~/.gemini/antigravity/plugin_data/agy-cache-keepalive/{settings,keepalive-state}.json`（权限 `0600`）。
 - **纯本机通信（零第三方外网请求）**：仅连接本机 `127.0.0.1` 的 Antigravity CDP 端口与经 `SIDECAR_TOKEN` 鉴权的本地 Web UI，不向任何第三方服务器发送数据。
 - **零篡改原则**：绝不修改 `app.asar` 或 Antigravity 客户端二进制；前端完全使用安全 DOM API（无 `innerHTML` 或 `eval`）。
+
+## 同系列 Antigravity 插件
+
+- **[agy-context-inspector](https://github.com/Rudy-GOGOGO/agy-context-inspector)** — Antigravity 2.0 纯本地、零污染的全量上下文浏览器与资产体检插件（完整上下文、文件活动、子智能体、MCP 调用轨迹、Hooks 体检、Rules 预算与 Skill 时间线）。
 
 ## 开源协议
 
