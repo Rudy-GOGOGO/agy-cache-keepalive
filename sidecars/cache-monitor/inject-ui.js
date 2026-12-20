@@ -68,6 +68,30 @@
   let iconWrap = null;
   let labelSpan = null;
   let mountedAnchor = null;
+  let hasMaskedKeepAliveSteps = false;
+  let lastRender = {
+    color: '',
+    ariaLabel: null,
+    status: '',
+    iconOnly: null,
+    isProbing: null,
+    iconKey: '',
+    labelText: null,
+    labelDisplay: null
+  };
+
+  function resetRenderCache() {
+    lastRender = {
+      color: '',
+      ariaLabel: null,
+      status: '',
+      iconOnly: null,
+      isProbing: null,
+      iconKey: '',
+      labelText: null,
+      labelDisplay: null
+    };
+  }
 
   let popWrap = null;
   let popCard = null;
@@ -230,24 +254,30 @@
   function maskTransientKeepAliveSteps() {
     const cid = currentConvId();
     const isProbingHere = Boolean(cid && activeProbes.has(cid));
-    const userSteps = document.querySelectorAll('[data-testid="user-input-step"]');
-    for (const el of userSteps) {
-      const text = String(el.textContent || '');
-      if (text.includes(KEEPALIVE_MARKER)) {
-        const turnBox = el.closest('[data-step-index]') || el.parentElement;
-        if (turnBox) {
-          turnBox.setAttribute('data-ptmod-ka-hidden', isProbingHere ? '1' : '0');
-          if (isProbingHere && turnBox.nextElementSibling) {
-            turnBox.nextElementSibling.setAttribute('data-ptmod-ka-hidden', '1');
+    if (!isProbingHere && !hasMaskedKeepAliveSteps) return;
+    if (isProbingHere) {
+      const userSteps = document.querySelectorAll('[data-testid="user-input-step"]');
+      for (const el of userSteps) {
+        const text = String(el.textContent || '');
+        if (text.includes(KEEPALIVE_MARKER)) {
+          const turnBox = el.closest('[data-step-index]') || el.parentElement;
+          if (turnBox) {
+            if (turnBox.getAttribute('data-ptmod-ka-hidden') !== '1') {
+              turnBox.setAttribute('data-ptmod-ka-hidden', '1');
+            }
+            if (turnBox.nextElementSibling && turnBox.nextElementSibling.getAttribute('data-ptmod-ka-hidden') !== '1') {
+              turnBox.nextElementSibling.setAttribute('data-ptmod-ka-hidden', '1');
+            }
+            hasMaskedKeepAliveSteps = true;
           }
         }
       }
+      return;
     }
-    if (!isProbingHere) {
-      for (const el of document.querySelectorAll('[data-ptmod-ka-hidden="1"]')) {
-        el.removeAttribute('data-ptmod-ka-hidden');
-      }
+    for (const el of document.querySelectorAll('[data-ptmod-ka-hidden="1"]')) {
+      el.removeAttribute('data-ptmod-ka-hidden');
     }
+    hasMaskedKeepAliveSteps = false;
   }
 
   globalThis.__agyCacheToolProbeState = info => {
@@ -1642,15 +1672,31 @@
       labelSpan = null;
     }
     mountedAnchor = null;
+    resetRenderCache();
   }
 
-  function ensureMounted() {
-    const found = findPrimaryComposerAnchor();
+  function ensureMounted({ forceRescan = false } = {}) {
+    let found = null;
+    if (
+      !forceRescan
+      && hostEl
+      && hostEl.isConnected
+      && mountedAnchor
+      && mountedAnchor.model?.isConnected
+      && mountedAnchor.anchor?.isConnected
+      && mountedAnchor.parent?.isConnected
+      && hostEl.parentElement === mountedAnchor.parent
+    ) {
+      found = mountedAnchor;
+    } else {
+      found = findPrimaryComposerAnchor();
+    }
     if (!found) {
       unmountTrigger();
       return false;
     }
     if (!hostEl) {
+      resetRenderCache();
       hostEl = document.createElement('span');
       hostEl.className = 'ptmod-cache-host';
       hostEl.setAttribute(EXT_ROOT_ATTR, EXT_ROOT_VAL);
@@ -1701,7 +1747,7 @@
     return true;
   }
 
-  function syncUi() {
+  function syncUi({ forceRescan = false } = {}) {
     if (disposed) return;
     maskTransientKeepAliveSteps();
     if (!globalSettings.enabled) {
@@ -1716,7 +1762,7 @@
       stopTick();
       return;
     }
-    if (!ensureMounted()) {
+    if (!ensureMounted({ forceRescan })) {
       stopTick();
       return;
     }
@@ -1746,16 +1792,48 @@
               ? `${st.status === 'expiring' ? txt('将到期', 'Warn') : txt('有效', 'OK')} ${countdownStr}`
               : countdownStr;
 
+    const iconOnly = Boolean(globalSettings.iconOnly);
+    const isProbing = Boolean(st.isProbing);
     const kaArmed = Boolean(eff.keepaliveEnabled && (st.ka?.state === 'armed' || st.ka?.state === 'due' || st.ka?.state === 'probing'));
-    triggerBtn.style.color = color;
-    triggerBtn.setAttribute('aria-label', labelText);
-    triggerBtn.setAttribute('data-cache-status', st.status);
-    triggerBtn.classList.toggle('is-icon-only', Boolean(globalSettings.iconOnly));
-    triggerBtn.classList.toggle('is-probing', Boolean(st.isProbing));
+    const arcBucket = (st.status === 'valid' || st.status === 'expiring')
+      ? Math.round(st.progress * 200)
+      : (st.status === 'probing' ? 'p' : '0');
+    const iconKey = `${st.status}|${arcBucket}|${kaArmed ? 1 : 0}`;
+    const nextLabel = iconOnly ? '' : labelText;
+    const nextDisplay = iconOnly ? 'none' : '';
 
-    iconWrap.replaceChildren(makeSvgIcon(st.status, st.progress, kaArmed));
-    labelSpan.textContent = globalSettings.iconOnly ? '' : labelText;
-    labelSpan.style.display = globalSettings.iconOnly ? 'none' : '';
+    if (color !== lastRender.color) {
+      triggerBtn.style.color = color;
+      lastRender.color = color;
+    }
+    if (labelText !== lastRender.ariaLabel) {
+      triggerBtn.setAttribute('aria-label', labelText);
+      lastRender.ariaLabel = labelText;
+    }
+    if (st.status !== lastRender.status) {
+      triggerBtn.setAttribute('data-cache-status', st.status);
+      lastRender.status = st.status;
+    }
+    if (iconOnly !== lastRender.iconOnly) {
+      triggerBtn.classList.toggle('is-icon-only', iconOnly);
+      lastRender.iconOnly = iconOnly;
+    }
+    if (isProbing !== lastRender.isProbing) {
+      triggerBtn.classList.toggle('is-probing', isProbing);
+      lastRender.isProbing = isProbing;
+    }
+    if (iconKey !== lastRender.iconKey) {
+      iconWrap.replaceChildren(makeSvgIcon(st.status, st.progress, kaArmed));
+      lastRender.iconKey = iconKey;
+    }
+    if (nextLabel !== lastRender.labelText) {
+      labelSpan.textContent = nextLabel;
+      lastRender.labelText = nextLabel;
+    }
+    if (nextDisplay !== lastRender.labelDisplay) {
+      labelSpan.style.display = nextDisplay;
+      lastRender.labelDisplay = nextDisplay;
+    }
 
     if (st.status === 'valid' || st.status === 'expiring' || st.status === 'probing') startTick();
     else stopTick();
@@ -1841,12 +1919,60 @@
   window.addEventListener('resize', onResizeOrScroll, { passive: true });
   window.addEventListener('scroll', onResizeOrScroll, { capture: true, passive: true });
 
+  const OBSERVER_IGNORE_SELECTOR = [
+    `[${EXT_ROOT_ATTR}="${EXT_ROOT_VAL}"]`,
+    '[data-agy-powertools-root]',
+    '[contenteditable]',
+    '[data-markdown-root]',
+    '[data-testid="holiday-frost-overlay"]',
+    '[data-testid="holiday-snow-overlay"]'
+  ].join(',');
+
+  function nodeContainsAny(node, targetA, targetB) {
+    if (!node) return false;
+    if (node === targetA || node === targetB) return true;
+    if (node.nodeType === 1 && typeof node.contains === 'function') {
+      if (targetA && node.contains(targetA)) return true;
+      if (targetB && node.contains(targetB)) return true;
+    }
+    return false;
+  }
+
+  function isIgnoredMutationRecord(record) {
+    if (!record) return true;
+    if (record.type === 'childList' && record.removedNodes?.length) {
+      const watchModel = mountedAnchor?.model || null;
+      for (const node of record.removedNodes) {
+        if (nodeContainsAny(node, hostEl, watchModel)) return false;
+      }
+    }
+    const targetEl = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+    if (targetEl?.closest?.(OBSERVER_IGNORE_SELECTOR)) return true;
+    if (record.type === 'childList') {
+      const added = record.addedNodes ? [...record.addedNodes] : [];
+      const removed = record.removedNodes ? [...record.removedNodes] : [];
+      const nodes = [...added, ...removed];
+      if (
+        nodes.length > 0
+        && nodes.every(n => n?.nodeType === 1 && n.matches?.(`[${EXT_ROOT_ATTR}="${EXT_ROOT_VAL}"]`))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   let domScanTimer = null;
+  let pendingForceRescan = false;
   let lastPath = location.pathname;
-  const scheduleDomSync = () => {
-    if (disposed || domScanTimer) return;
+  const scheduleDomSync = (forceRescan = false) => {
+    if (disposed) return;
+    if (forceRescan) pendingForceRescan = true;
+    if (domScanTimer) return;
     domScanTimer = setTimeout(() => {
       domScanTimer = null;
+      const shouldRescan = pendingForceRescan;
+      pendingForceRescan = false;
       if (disposed) return;
       const pathChanged = location.pathname !== lastPath;
       if (pathChanged) {
@@ -1856,20 +1982,39 @@
         closePopover();
         void fetchCurrentState(true);
       }
-      syncUi();
+      syncUi({ forceRescan: shouldRescan || pathChanged });
     }, 120);
   };
 
-  const observer = new MutationObserver(scheduleDomSync);
+  const onPopState = () => { scheduleDomSync(true); };
+  window.addEventListener('popstate', onPopState);
+
+  const observer = new MutationObserver(records => {
+    if (disposed) return;
+    if (location.pathname !== lastPath) {
+      scheduleDomSync(true);
+      return;
+    }
+    for (const record of records) {
+      if (!isIgnoredMutationRecord(record)) {
+        scheduleDomSync(true);
+        return;
+      }
+    }
+  });
   observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
 
   const pollTimer = setInterval(() => {
     if (disposed || document.hidden) return;
+    if (location.pathname !== lastPath) {
+      scheduleDomSync(true);
+      return;
+    }
     void fetchCurrentState(false);
   }, 2500);
 
   void fetchCurrentState(true);
-  syncUi();
+  syncUi({ forceRescan: true });
 
   globalThis.__agyCacheTool = {
     version: VERSION,
@@ -1884,6 +2029,7 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResizeOrScroll);
       window.removeEventListener('scroll', onResizeOrScroll, true);
+      window.removeEventListener('popstate', onPopState);
       activeProbes.clear();
       pendingForceRefresh.clear();
       maskTransientKeepAliveSteps();

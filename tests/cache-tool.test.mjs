@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 import { createSettingsStore, DEFAULT_SETTINGS, isValidSetting } from '../sidecars/cache-monitor/settings.mjs';
 import { createSessionCacheReader, estimateTurnCostUsd, matchPrice, normalizeModelKey } from '../sidecars/cache-monitor/session-cache.mjs';
@@ -1047,5 +1051,334 @@ test('trailing orphan keep-alive detection prevents stacking probes and never to
     if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('inject-ui avoids MutationObserver self-trigger loop, ignores editor typing, and skips no-op DOM writes', async () => {
+  const uiCode = readFileSync(join(__dirname, '..', 'sidecars', 'cache-monitor', 'inject-ui.js'), 'utf8');
+
+  const observers = [];
+  const metrics = {
+    replaceChildren: 0,
+    setAttribute: 0,
+    textContentWrites: 0,
+    getComputedStyle: 0,
+    getClientRects: 0
+  };
+
+  function emitMutation(record) {
+    if (!record?.target?.isConnected) return;
+    if (!fakeDoc.body?.contains?.(record.target)) return;
+    for (const obs of observers) {
+      if (obs.active) obs.cb([record]);
+    }
+  }
+
+  class FakeClassList {
+    constructor(el) { this.el = el; this.set = new Set(); }
+    toggle(name, force) {
+      const want = force === undefined ? !this.set.has(name) : Boolean(force);
+      if (want) this.set.add(name);
+      else this.set.delete(name);
+      this.el._className = [...this.set].join(' ');
+      return want;
+    }
+    contains(name) { return this.set.has(name); }
+  }
+
+  class FakeElement {
+    constructor(tagName, ownerDoc) {
+      this.nodeType = 1;
+      this.tagName = String(tagName).toUpperCase();
+      this.ownerDocument = ownerDoc;
+      this.parentElement = null;
+      this.children = [];
+      this.attrs = new Map();
+      this.style = {};
+      this._className = '';
+      this._textContent = '';
+      this.classList = new FakeClassList(this);
+      this.listeners = new Map();
+      this._display = '';
+    }
+    get parentNode() { return this.parentElement; }
+    get childNodes() { return this.children; }
+    get className() { return this._className; }
+    set className(val) {
+      this._className = String(val || '');
+      this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+    }
+    get textContent() { return this._textContent; }
+    set textContent(val) {
+      const next = String(val ?? '');
+      if (this.ownerDocument?.tracking && this.closest?.('[data-agy-ext-root="cache-tool"]')) {
+        metrics.textContentWrites += 1;
+      }
+      this._textContent = next;
+      emitMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [] });
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === this.ownerDocument.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get nextSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+    }
+    get nextElementSibling() { return this.nextSibling; }
+    setAttribute(k, v) {
+      if (this.ownerDocument?.tracking && this.closest?.('[data-agy-ext-root="cache-tool"]')) {
+        metrics.setAttribute += 1;
+      }
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, new Set());
+      this.listeners.get(ev).add(fn);
+    }
+    removeEventListener(ev, fn) { this.listeners.get(ev)?.delete(fn); }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    matches(selector) {
+      return String(selector).split(',').map(s => s.trim()).filter(Boolean).some(part => {
+        if (part.startsWith(':scope > ')) part = part.slice(9).trim();
+        if (part.startsWith('.')) return this.classList.contains(part.slice(1));
+        const attrEq = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
+        const attrHas = part.match(/^\[([^=\]]+)\]$/);
+        if (attrHas) return this.attrs.has(attrHas[1]);
+        return this.tagName === part.toUpperCase();
+      });
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    appendChild(child) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      emitMutation({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
+      return child;
+    }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    insertBefore(child, refNode) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      emitMutation({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
+      return child;
+    }
+    replaceChildren(...nodes) {
+      if (this.ownerDocument?.tracking && this.closest?.('[data-agy-ext-root="cache-tool"]')) {
+        metrics.replaceChildren += 1;
+      }
+      const prev = [...this.children];
+      for (const c of prev) c.parentElement = null;
+      this.children = [];
+      for (const n of nodes) {
+        if (n.parentElement) n.remove();
+        n.parentElement = this;
+        this.children.push(n);
+      }
+      emitMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: prev });
+    }
+    remove() {
+      const parent = this.parentElement;
+      if (!parent) return;
+      const idx = parent.children.indexOf(this);
+      if (idx >= 0) parent.children.splice(idx, 1);
+      this.parentElement = null;
+      emitMutation({ type: 'childList', target: parent, addedNodes: [], removedNodes: [this] });
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const scopeOnly = String(selector).trim().startsWith(':scope > ');
+      const walk = node => {
+        for (const c of node.children) {
+          if (c.matches(selector)) out.push(c);
+          if (!scopeOnly) walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    getClientRects() {
+      if (this.ownerDocument?.tracking) metrics.getClientRects += 1;
+      return [{ width: 150, height: 28 }];
+    }
+    getBoundingClientRect() { return { left: 580, top: 900, right: 644, bottom: 928, width: 64, height: 28 }; }
+  }
+
+  const fakeDoc = {
+    hidden: false,
+    tracking: false,
+    documentElement: null,
+    head: null,
+    body: null,
+    createElement(tag) { return new FakeElement(tag, fakeDoc); },
+    createElementNS(_ns, tag) { return new FakeElement(tag, fakeDoc); },
+    getElementById(id) {
+      const all = fakeDoc.documentElement.querySelectorAll('*');
+      return all.find(n => n.id === id) || null;
+    },
+    querySelectorAll(sel) { return fakeDoc.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return fakeDoc.documentElement.querySelector(sel); },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  fakeDoc.documentElement = new FakeElement('html', fakeDoc);
+  fakeDoc.head = new FakeElement('head', fakeDoc);
+  fakeDoc.body = new FakeElement('body', fakeDoc);
+  fakeDoc.documentElement.append(fakeDoc.head, fakeDoc.body);
+
+  function buildComposer(convParent) {
+    const card = fakeDoc.createElement('div');
+    card.className = 'surface-composer-card';
+    const editor = fakeDoc.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    const flexRow = fakeDoc.createElement('div');
+    flexRow._display = 'flex';
+    const modelWrap = fakeDoc.createElement('div');
+    const modelBtn = fakeDoc.createElement('button');
+    modelBtn.setAttribute('data-testid', 'model-selector-trigger');
+    modelBtn._textContent = 'Gemini Neon High';
+    modelWrap.appendChild(modelBtn);
+    flexRow.appendChild(modelWrap);
+    card.append(editor, flexRow);
+    convParent.appendChild(card);
+    return { card, editor, flexRow, modelBtn };
+  }
+
+  const composer1 = buildComposer(fakeDoc.body);
+
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.active = false; observers.push(this); }
+    observe() { this.active = true; }
+    disconnect() { this.active = false; }
+  }
+
+  const nowMs = Date.now();
+  const sandbox = {
+    document: fakeDoc,
+    window: {
+      innerWidth: 1440,
+      innerHeight: 960,
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    location: { pathname: '/c/conv-stability-1' },
+    MutationObserver: FakeMutationObserver,
+    getComputedStyle(el) {
+      if (fakeDoc.tracking) metrics.getComputedStyle += 1;
+      return { display: el?._display || 'block' };
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    console,
+    __agyCacheToolBoot: {
+      version: '2.5.0',
+      bundleHash: 'test-hash-1',
+      globalSettings: { enabled: true, hideWhenCold: true, labelMode: 'countdown', ttlSec: 540, warnSec: 60 },
+      conversationOverrides: {},
+      prefs: { language: 'zh-CN', currency: { code: 'USD', symbol: '$', rate: 1, decimals: 2 } }
+    }
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.__agyCacheToolHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method === 'state') {
+      queueMicrotask(() => {
+        sandbox.__agyCacheToolReceive?.(req.id, {
+          ok: true,
+          snapshot: {
+            conversationId: 'conv-stability-1',
+            usedTokens: 64000,
+            modelName: 'Gemini Neon High',
+            // Expired cache so countdown does not change between syncs.
+            lastRequestAtMs: nowMs - 900_000,
+            effectiveLastWarmAtMs: nowMs - 900_000,
+            effectiveTtlSec: 540,
+            keepalive: { state: 'already_expired', hasLearnedTtl: false }
+          }
+        });
+      });
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(uiCode, sandbox);
+  try {
+    await new Promise(r => setTimeout(r, 30));
+
+    const mountedHost = composer1.flexRow.querySelector('[data-agy-ext-root="cache-tool"]');
+    assert.ok(mountedHost, 'cache-tool should mount inside composer flex row');
+
+    // Enable tracking AFTER initial mount & state hydration.
+    fakeDoc.tracking = true;
+
+    // 1. Wait across multiple 120ms debounce windows -> must NOT self-trigger any DOM writes or reflows!
+    await new Promise(r => setTimeout(r, 420));
+    assert.equal(metrics.replaceChildren, 0, 'idle must not rebuild SVG');
+    assert.equal(metrics.textContentWrites, 0, 'idle must not rewrite label text');
+    assert.equal(metrics.setAttribute, 0, 'idle must not rewrite trigger attributes');
+    assert.equal(metrics.getComputedStyle, 0, 'idle must not call getComputedStyle');
+    assert.equal(metrics.getClientRects, 0, 'idle must not call getClientRects');
+
+    // 2. Simulate typing 25 paragraphs inside [contenteditable="true"] -> must be completely ignored!
+    for (let i = 0; i < 25; i++) {
+      const p = fakeDoc.createElement('p');
+      p._textContent = `Long input paragraph ${i}`;
+      composer1.editor.appendChild(p);
+    }
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(metrics.replaceChildren, 0, 'typing in editor must not rebuild SVG');
+    assert.equal(metrics.textContentWrites, 0, 'typing in editor must not rewrite label');
+    assert.equal(metrics.getComputedStyle, 0, 'typing in editor must not force getComputedStyle');
+    assert.equal(metrics.getClientRects, 0, 'typing in editor must not force getClientRects');
+
+    // 3. Repeated no-op __agyCacheToolSync calls must still perform 0 DOM mutations and 0 anchor rescans!
+    sandbox.__agyCacheToolSync({});
+    sandbox.__agyCacheToolSync({});
+    assert.equal(metrics.replaceChildren, 0);
+    assert.equal(metrics.textContentWrites, 0);
+    assert.equal(metrics.setAttribute, 0);
+    assert.equal(metrics.getComputedStyle, 0);
+
+    // 4. Real setting change (iconOnly: true) MUST update DOM cleanly.
+    sandbox.__agyCacheToolSync({ settingsChanged: true, globalSettings: { iconOnly: true } });
+    assert.equal(metrics.textContentWrites, 1, 'iconOnly toggle should update label text once');
+
+    // 5. If host replaces the composer card, MutationObserver MUST detect removal and remount on the new composer!
+    composer1.card.remove();
+    const composer2 = buildComposer(fakeDoc.body);
+    await new Promise(r => setTimeout(r, 180));
+    const remounted = composer2.flexRow.querySelector('[data-agy-ext-root="cache-tool"]');
+    assert.ok(remounted, 'cache-tool should remount when composer is replaced');
+  } finally {
+    sandbox.__agyCacheTool?.dispose?.();
   }
 });
